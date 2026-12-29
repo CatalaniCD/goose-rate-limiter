@@ -41,6 +41,7 @@ so Goose only ever knows the limiter — and the limiter holds no client-facing 
 | [`docs/plan.md`](docs/plan.md) | files that change, order of work, risks, proof |
 | [`docs/testing.md`](docs/testing.md) | the 16 checks, evidence, gaps |
 | [`docs/review.md`](docs/review.md) | the bug / security / compliance passes and their findings |
+| [`docs/goose-custom-provider-guideline.md`](docs/goose-custom-provider-guideline.md) | step-by-step: add the limiter in Goose as a **custom provider** (`goose configure` → Custom Providers) and test it |
 
 ## How it works
 
@@ -285,6 +286,14 @@ Because the limiter takes the **same port** the LiteLLM proxy did, no Goose chan
 needed beyond the host above — the limiter is the gateway. `../start_stack.sh` now starts
 the limiter by default (`GW_LITELLM=1 ./start_stack.sh` restores LiteLLM).
 
+**Custom provider route (recommended):** `goose configure` → *Custom Providers* →
+*Add A Custom Provider* → OpenAI Compatible, API URL `http://127.0.0.1:4000`,
+no auth, models `goose-worker, goose-planner`, base path `v1/chat/completions`.
+That writes `~/.config/goose/custom_providers/custom_goose-rate-limiter.json` and
+makes Goose use it as `custom_goose-rate-limiter`. Full walkthrough (screen by
+screen + test commands):
+[`docs/goose-custom-provider-guideline.md`](docs/goose-custom-provider-guideline.md).
+
 To run the limiter on a different port (leaving LiteLLM on 4000), set `listen.port`
 in `config.yaml` (e.g. 4001) and `LITELLM_HOST: http://localhost:4001/`.
 
@@ -352,7 +361,7 @@ goose-rate-limiter/
 ├── LICENSE           # MIT
 ├── README.md
 └── docs/
-    └── intent.md  spec.md  plan.md  testing.md  review.md
+    └── intent.md  spec.md  plan.md  testing.md  review.md  goose-custom-provider-guideline.md
 ```
 
 ## Repository
