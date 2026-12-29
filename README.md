@@ -118,6 +118,7 @@ across keys. The models do not change: keys belong to the upstream.
 | route | behaviour |
 |---|---|
 | `POST /v1/chat/completions` (also `/chat/completions`) | **limited** — queue → upstream → tokens counted |
+| `GET /model/info` (also `/v1/model/info`) | **local** — LiteLLM model discovery: `{data:[{model_name, litellm_params, model_info}]}`; Goose's LiteLLM provider reads it to install the model list |
 | `GET /v1/models` | proxied to OpenRouter |
 | any other path | proxied untouched |
 | `GET /health`, `/health/liveliness` | `{ok, ready, uptime_s, upstream, models, keys, keys_healthy, default}` |
@@ -142,6 +143,28 @@ Edit `config.json`:
 
 then `./start.sh --stop && ./start.sh`. `"default"` is the bucket for any other model
 name (so an unknown model is still limited, never unlimited).
+
+### Context size and capabilities (`/model/info`)
+
+Goose's LiteLLM provider calls `GET /model/info` to install the models and reads
+`model_info.max_input_tokens`, `supports_vision` and `supports_prompt_caching`. Set
+them per model in `config.json`:
+
+```json
+"goose-worker": {
+  "upstream_model": "particle-ai/particle-1:free",
+  "rpm": 19, "tpm": 500000, "max_parallel_requests": 2,
+  "max_input_tokens": 1000000,
+  "max_output_tokens": 16384,
+  "supports_vision": false,
+  "supports_prompt_caching": false
+}
+```
+
+Defaults when omitted: `max_input_tokens` 128000, `max_output_tokens` 16384, both
+supports flags `false`. Restart the limiter after editing (`./start.sh --stop && ./start.sh`).
+On the Goose side, `GOOSE_CONTEXT_LIMIT` (env or config.yaml) overrides the context
+limit for the main model regardless of `/model/info`.
 
 ## Run
 
@@ -204,7 +227,7 @@ in `config.json` (e.g. 4001) and `LITELLM_HOST: http://localhost:4001/`.
 ## Tests
 
 ```bash
-node test.js        # 15 assertions, no framework
+node test.js        # 16 assertions, no framework
 ```
 
 Covers: `env.js` (`.env` → `process.env`, real env wins), `keyring` (4 keys parsed,
@@ -215,7 +238,7 @@ and an end-to-end run with a mock upstream: `/health`, 4 concurrent calls all 20
 rpm 2 enforced, model alias rewritten, `x-ratelimit-queue-ms`, `/stats`, unknown model →
 `*` bucket, `stream:true` SSE relay + usage counted from the usage frame (+77 tokens).
 
-**Measured 2026-12-29:** 15/15 passed; a real OpenRouter call through the limiter
+**Measured 2026-12-29:** 16/16 passed; a real OpenRouter call through the limiter
 returned `particle-ai/particle-1:free` with `x-ratelimit-queue-ms: 0`, 105 tokens
 counted; a `goose run` through the limiter answered `pong` with 4 served calls.
 
@@ -252,7 +275,7 @@ goose-rate-limiter/
 ├── server.js         # the HTTP gateway (limits, proxy, /health, /stats)
 ├── config.json       # listen, upstream, models, retry, queue
 ├── .env.example      # copy to .env (gitignored)
-├── test.js           # node test.js → 15/15
+├── test.js           # node test.js → 16/16
 ├── start.sh          # start/stop in the background
 ├── LICENSE           # MIT
 ├── README.md

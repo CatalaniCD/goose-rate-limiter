@@ -236,6 +236,7 @@ async function e2e() {
       'test-model': {
         upstream_model: 'mock/model', rpm: 2, tpm: 0,
         max_parallel_requests: 2, window_ms: 1000,
+        max_input_tokens: 32000, supports_vision: true,
       },
     },
     retry: { upstream_429_retries: 0 },
@@ -281,6 +282,16 @@ async function e2e() {
   try {
     assert(h.ok === true, 'health not ok');
     ok('/health → ok, models ' + JSON.stringify(h.models));
+
+    // LiteLLM model discovery used by goose's litellm provider
+    const mi = JSON.parse((await get(PORT, '/model/info')).body);
+    assert(Array.isArray(mi.data) && mi.data.length === 1,
+      '/model/info data: ' + JSON.stringify(mi));
+    assert.strictEqual(mi.data[0].model_name, 'test-model');
+    assert.strictEqual(mi.data[0].litellm_params.model, 'mock/model');
+    assert.strictEqual(mi.data[0].model_info.max_input_tokens, 32000);
+    assert.strictEqual(mi.data[0].model_info.supports_vision, true);
+    ok('/model/info → LiteLLM model list (model_name, model_info)');
 
     // 4 concurrent calls with rpm 2 / 1 s
     const t0 = Date.now();

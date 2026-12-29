@@ -10,6 +10,7 @@
  *
  * Routes: POST /v1/chat/completions  (limited)
  *         GET  /v1/models            (proxied)
+ *         GET  /model/info           (local, LiteLLM model discovery)
  *         GET  /health · /stats      (local)
  *         *                          (proxied, untouched)
  */
@@ -101,6 +102,32 @@ function resolveModel(requested) {
     };
   }
   return { limiter: limiters.get('*'), upstreamModel: requested };
+}
+
+/**
+ * LiteLLM-compatible /model/info payload. Goose's LiteLLM provider
+ * calls GET /model/info to install the model list; it reads
+ * model_name and model_info.max_input_tokens / supports_vision /
+ * supports_prompt_caching.
+ * @return {{data: Array<object>}}
+ */
+function modelInfo() {
+  const data = [];
+  for (const [name, m] of Object.entries(CFG.models || {})) {
+    data.push({
+      model_name: name,
+      litellm_params: { model: m.upstream_model || name },
+      model_info: {
+        id: name,
+        max_input_tokens: Number(m.max_input_tokens || 128000),
+        max_output_tokens: Number(m.max_output_tokens || 16384),
+        supports_prompt_caching: m.supports_prompt_caching === true,
+        supports_vision: m.supports_vision === true,
+        mode: 'chat',
+      },
+    });
+  }
+  return { data };
 }
 
 // keep the queue moving as windows expire
@@ -439,6 +466,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' &&
       (p === '/chat/completions' || p === '/v1/chat/completions')) {
       return handleChat(req, res, rid);
+    }
+    if (req.method === 'GET' &&
+      (p === '/model/info' || p === '/v1/model/info')) {
+      return sendJSON(res, 200, modelInfo());
     }
     if (req.method === 'GET' && (p === '/v1/models' || p === '/models')) {
       return proxy('GET', req, res, '/models');

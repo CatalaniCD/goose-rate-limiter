@@ -17,7 +17,8 @@
       "upstream_model": "particle-ai/particle-1:free",
       "rpm": 19,
       "tpm": 500000,
-      "max_parallel_requests": 2
+      "max_parallel_requests": 2,
+      "max_input_tokens": 1000000
     },
     "goose-planner": {
       "upstream_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
