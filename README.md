@@ -19,15 +19,15 @@ so Goose only ever knows the limiter.
 
 | file | lines | what it is |
 |---|---:|---|
-| `limiter.js` | ~150 | `ModelLimiter` — pure in-memory state: rpm window, tpm window, max parallel, FIFO queue. No I/O. |
-| `env.js` | ~100 | the only `.env` reader: `require('./env')` puts `.env` into `process.env` (real env wins). |
-| `logger.js` | ~100 | JSON-line logging to `logs/limiter.log` with UTC `ts`, level, request id; secrets redacted. |
-| `keyring.js` | ~150 | one key or many (`OPENROUTER_API_KEYS`), even round-robin spread, per-key cooldown. |
-| `server.js` | 276 | OpenAI-compatible HTTP server: limits `/v1/chat/completions`, proxies everything else, `/health`, `/stats`. |
-| `config.json` | 38 | listen host/port, upstream URL, default + per-model limits, retry, queue. |
-| `test.js` | 192 | dependency-free test runner: 4 unit tests + 1 end-to-end test (mock upstream). |
-| `start.sh` | 47 | start/stop the limiter in the background with a health wait. |
-| `.env` | 3 | `OPENROUTER_API_KEY` (chmod 600), optional `RATE_LIMITER_KEY`. |
+| `limiter.js` | 202 | `ModelLimiter` — pure in-memory state: rpm window, tpm window, max parallel, FIFO queue. No I/O. |
+| `env.js` | 93 | the only `.env` reader: `require('./env')` puts `.env` into `process.env` (real env wins). |
+| `logger.js` | 83 | JSON-line logging to `logs/limiter.log` with UTC `ts`, level, request id; secrets redacted. |
+| `keyring.js` | 147 | one key or many (`OPENROUTER_API_KEYS`), least-in-flight + round-robin spread, per-key cooldown. |
+| `server.js` | 492 | OpenAI-compatible HTTP server: limits `/v1/chat/completions`, proxies everything else, `/health`, `/stats`. |
+| `config.json` | 39 | listen host/port, upstream URL, default + per-model limits, retry, queue. |
+| `test.js` | 357 | dependency-free test runner: 8 unit tests + 1 end-to-end test (mock upstream). |
+| `start.sh` | 67 | start/stop the limiter in the background with a health wait; logs in `logs/`. |
+| `.env` | 27 | `OPENROUTER_API_KEY` (chmod 600), optional `OPENROUTER_API_KEYS`, `RATE_LIMITER_KEY`. |
 | `README.md` | this | |
 
 ## Docs
@@ -35,9 +35,9 @@ so Goose only ever knows the limiter.
 | artifact | what it holds |
 |---|---|
 | [`docs/intent.md`](docs/intent.md) | the problem, what is wanted, constraints, open questions |
-| [`docs/spec.md`](docs/spec.md) | R1–R15 requirements, architecture, API contract, config, acceptance |
+| [`docs/spec.md`](docs/spec.md) | R1–R18 requirements, architecture, API contract, config, acceptance |
 | [`docs/plan.md`](docs/plan.md) | files that change, order of work, risks, proof |
-| [`docs/testing.md`](docs/testing.md) | the 12 checks, evidence, gaps |
+| [`docs/testing.md`](docs/testing.md) | the 15 checks, evidence, gaps |
 | [`docs/review.md`](docs/review.md) | the bug / security / compliance passes and their findings |
 
 ## How it works
@@ -120,8 +120,8 @@ across keys. The models do not change: keys belong to the upstream.
 | `POST /v1/chat/completions` (also `/chat/completions`) | **limited** — queue → upstream → tokens counted |
 | `GET /v1/models` | proxied to OpenRouter |
 | any other path | proxied untouched |
-| `GET /health`, `/health/liveliness` | `{ok, uptime_s, upstream, models, default}` |
-| `GET /stats` | per-model live counters: `served`, `tokens_total`, `tokens_last_minute`, `used_last_minute`, `in_flight`, `queued`, `blocked_for_ms`, `avg_wait_ms`, `rejected` |
+| `GET /health`, `/health/liveliness` | `{ok, ready, uptime_s, upstream, models, keys, keys_healthy, default}` |
+| `GET /stats` | per-model live counters (`served`, `tokens_total`, `tokens_last_minute`, `used_last_minute`, `in_flight`, `queued`, `blocked_for_ms`, `avg_wait_ms`, `rejected`) + `keys[]` (id, in_flight, healthy, cooldown_ms, requests, failures) |
 
 Response headers on a limited call: `x-ratelimit-queue-ms` (how long it waited in the
 queue) and `x-ratelimit-model` (the model name Goose asked for).
@@ -147,7 +147,7 @@ name (so an unknown model is still limited, never unlimited).
 
 ```bash
 cd /root/workspace/goose-rate-limiter
-./start.sh              # background on 127.0.0.1:4000, waits for /health, log in ../logs/
+./start.sh              # background on 127.0.0.1:4000, waits for /health, log in logs/
 ./start.sh --foreground # in this terminal
 ./start.sh --stop
 curl -s http://127.0.0.1:4000/health | jq
@@ -175,7 +175,12 @@ Two rules, enforced by `env.js` (and by `start.sh` before it execs node):
 `Authorization` header is never forwarded (Goose never sees the key).
 
 Env overrides: `PORT`, `HOST`, `RATE_LIMITER_CONFIG`, `OPENROUTER_BASE_URL`,
-`RATE_LIMITER_KEY`, `RATE_LIMITER_ENV_FILE` (default `./.env`).
+`RATE_LIMITER_KEY`, `RATE_LIMITER_ENV_FILE` (default `./.env`),
+`UPSTREAM_TIMEOUT_MS` (default 120000), `LOG_LEVEL`, `RATE_LIMITER_LOG_DIR`,
+`RATE_LIMITER_LOG_MAX_BYTES`.
+
+**Shutdown.** `SIGTERM` / `SIGINT` stop accepting, drain, log
+`shutdown` → `shutdown complete`, and exit. `start.sh --stop` sends it.
 
 ## Wiring Goose
 
@@ -199,16 +204,18 @@ in `config.json` (e.g. 4001) and `LITELLM_HOST: http://localhost:4001/`.
 ## Tests
 
 ```bash
-node test.js        # 12 assertions, no framework
+node test.js        # 15 assertions, no framework
 ```
 
-Covers: rpm window (4 requests at rpm 2 take ~1 s), `max_parallel_requests` (peak 1),
-tpm window (waits once the window is full), queue timeout → `QUEUE_TIMEOUT`,
+Covers: `env.js` (`.env` → `process.env`, real env wins), `keyring` (4 keys parsed,
+3 keys used 3×, 429 cools a key), `logger` redaction, rpm window (4 requests at rpm 2
+take ~1 s), `max_parallel_requests` (peak 1), tpm window (waits once the window is
+full), queue timeout → `QUEUE_TIMEOUT`,
 and an end-to-end run with a mock upstream: `/health`, 4 concurrent calls all 200 with
 rpm 2 enforced, model alias rewritten, `x-ratelimit-queue-ms`, `/stats`, unknown model →
 `*` bucket, `stream:true` SSE relay + usage counted from the usage frame (+77 tokens).
 
-**Measured 2026-12-28:** 12/12 passed; a real OpenRouter call through the limiter
+**Measured 2026-12-29:** 15/15 passed; a real OpenRouter call through the limiter
 returned `particle-ai/particle-1:free` with `x-ratelimit-queue-ms: 0`, 105 tokens
 counted; a `goose run` through the limiter answered `pong` with 4 served calls.
 
@@ -240,10 +247,12 @@ tokens=22`), and `GET /v1/models` (proxied, 460 models) still lists it.
 goose-rate-limiter/
 ├── limiter.js        # the state machine (rpm / tpm / parallel / queue)
 ├── env.js            # the only .env reader → process.env (OPENROUTER_API_KEY)
-├── server.js         # the HTTP gateway
+├── keyring.js        # one or many keys: least-in-flight + round-robin, cooldown
+├── logger.js         # UTC ISO-8601 JSON lines → logs/limiter.log, redacted
+├── server.js         # the HTTP gateway (limits, proxy, /health, /stats)
 ├── config.json       # listen, upstream, models, retry, queue
 ├── .env.example      # copy to .env (gitignored)
-├── test.js           # node test.js → 12/12
+├── test.js           # node test.js → 15/15
 ├── start.sh          # start/stop in the background
 ├── LICENSE           # MIT
 ├── README.md
@@ -257,7 +266,8 @@ goose-rate-limiter/
 |---|---|
 | remote | `origin` → <https://github.com/CatalaniCD/nodejs-llm-rate-limiter> |
 | branch | `master` (tracks `origin/master`) |
-| history | `8c47cd1` initial commit (LICENSE + placeholder README) → implementation commit |
+| history | `8c47cd1` initial → `bb19958` multi-key keyring + UTC logging |
+| docs | `docs/` — intent, spec, plan, testing, review |
 
 ```bash
 git fetch origin
