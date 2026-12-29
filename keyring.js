@@ -115,6 +115,19 @@ class KeyRing {
     entry.cooldownUntil = this.now() + wait;
   }
 
+  /**
+   * How long until the first cooled-down key is usable again.
+   * @return {number} milliseconds (0 when a key is already healthy)
+   */
+  soonestCooldownMs() {
+    const now = this.now();
+    let min = Infinity;
+    for (const e of this.entries) {
+      min = Math.min(min, Math.max(0, e.cooldownUntil - now));
+    }
+    return min === Infinity ? 0 : min;
+  }
+
   /** @return {object[]} per-key counters for /stats (never the key) */
   stats() {
     const now = this.now();

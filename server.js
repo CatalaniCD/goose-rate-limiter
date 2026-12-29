@@ -287,8 +287,15 @@ async function handleChat(req, res, rid) {
     const entry = RING.acquire();
     if (!entry) {
       limiter.release(0);
-      return sendError(res, 503, 'no healthy OpenRouter API key',
-        'keyring_empty', 'KEYRING_EMPTY');
+      if (!RING.size()) {
+        return sendError(res, 503, 'no OpenRouter API key configured',
+          'keyring_empty', 'KEYRING_EMPTY');
+      }
+      const waitMs = Math.max(1000, RING.soonestCooldownMs());
+      res.setHeader('retry-after', String(Math.ceil(waitMs / 1000)));
+      log.warn('keyring cooling', { rid, wait_ms: waitMs });
+      return sendError(res, 429, 'all OpenRouter keys are cooling down',
+        'rate_limit_error', 'KEYRING_COOLING');
     }
     let upRes;
     try {
