@@ -3,8 +3,8 @@
 > Stage 4 (Test) artifact: how the change is proven, what the evidence was, and
 > what is still uncovered.
 
-- **Date:** 2026-12-28
-- **Command:** `node test.js` → exit 0, **15/15 passed**
+- **Date:** 2026-12-29
+- **Command:** `node test.js` → exit 0, **16/16 passed**
 - **Dependencies:** none (Node stdlib only: `assert`, `http`, `child_process`)
 
 ## Strategy
@@ -20,7 +20,7 @@ Two layers, both in one file, no framework:
 The limiter's state machine is deterministic; time is the only variable, so
 assertions are "took at least ~1 window" plus generous upper bounds.
 
-## The 12 checks
+## The 16 checks
 
 | # | test | asserts |
 |---|---|---|
@@ -32,6 +32,7 @@ assertions are "took at least ~1 window" plus generous upper bounds.
 | 3 | `unitTpm` | after 1 000 tokens in a 1 000-token window, the next acquire waits ≥ 0.8 s |
 | 4 | `unitQueueTimeout` | with the only slot held, `acquire()` rejects `QUEUE_TIMEOUT` (→ HTTP 429) |
 | 5 | e2e `/health` | `ok: true`, the model list is printed |
+| 5b | e2e `/model/info` | LiteLLM shape: `model_name`, `litellm_params.model`, `model_info.max_input_tokens` 32000, `supports_vision` true, sha256 `id`; `?litellm_model_id=<id>` → 1 row; unknown id → 400 |
 | 6 | e2e 4 concurrent calls | all HTTP 200 and total ≥ 900 ms at rpm 2 (queue, not fail) |
 | 7 | e2e alias | the upstream request carried `mock/model`, not `test-model` |
 | 8 | e2e header | `x-ratelimit-queue-ms` present (957 ms observed) |
@@ -74,7 +75,7 @@ e2e:
   ok  stream=true → SSE relayed, [DONE] seen
   ok  stream usage counted from the SSE usage chunk: +77 tokens
 
-15/15 passed
+16/16 passed
 ```
 
 Live checks outside the suite:

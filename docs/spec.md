@@ -29,6 +29,7 @@ request caching, a UI.
 | R16 | `OPENROUTER_API_KEY` is **the** standard name and is always read as `process.env.OPENROUTER_API_KEY`; `env.js` loads `.env` into `process.env` (real env wins), and `start.sh` exports it before exec. | one key name, one read path |
 | R17 | All logging is JSON lines with a UTC `ts` in `logs/limiter.log` (next to the code): level, `rid`, access log; secrets redacted; 5 MB rotation. | one file, one timestamp standard |
 | R18 | Several keys via `OPENROUTER_API_KEYS`; requests go to the healthy key with the fewest in-flight (ties round-robin); 401/403/429/5xx cool a key down and retry another. Models unchanged. | more throughput per key, evenly spread |
+| R19 | `GET /model/info` (and `/v1/model/info`) serves the LiteLLM model-discovery shape locally: `{data:[{model_name, litellm_params, model_info}]}` with `id` (sha256 of the alias), `db_model`, `mode`, `base_model`, `max_input_tokens`, `max_output_tokens`, `supports_*`; `?litellm_model_id=<id>` filters, unknown id → 400. | Goose's LiteLLM provider installs the models from this endpoint |
 | R9 | `stream: true` is relayed as SSE; `stream_options.include_usage` is forced; tokens are read from the usage frame. | streaming is the common case for Goose |
 | R10 | Tokens are counted from the upstream `usage`; fallback `chars/4`. | quota must be honest |
 | R11 | An upstream 429 returns the slot, waits `Retry-After` (or 1 s → 15 s backoff), retries twice. | the limiter must not wedge on an OpenRouter throttle |

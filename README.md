@@ -118,7 +118,7 @@ across keys. The models do not change: keys belong to the upstream.
 | route | behaviour |
 |---|---|
 | `POST /v1/chat/completions` (also `/chat/completions`) | **limited** — queue → upstream → tokens counted |
-| `GET /model/info` (also `/v1/model/info`) | **local** — LiteLLM model discovery: `{data:[{model_name, litellm_params, model_info}]}`; Goose's LiteLLM provider reads it to install the model list |
+| `GET /model/info` (also `/v1/model/info`) | **local** — LiteLLM model discovery: `{data:[{model_name, litellm_params, model_info}]}`; Goose's LiteLLM provider reads it to install the model list. `?litellm_model_id=<sha256>` filters to one deployment (`400` when unknown) |
 | `GET /v1/models` | proxied to OpenRouter |
 | any other path | proxied untouched |
 | `GET /health`, `/health/liveliness` | `{ok, ready, uptime_s, upstream, models, keys, keys_healthy, default}` |
@@ -161,10 +161,30 @@ them per model in `config.json`:
 }
 ```
 
-Defaults when omitted: `max_input_tokens` 128000, `max_output_tokens` 16384, both
-supports flags `false`. Restart the limiter after editing (`./start.sh --stop && ./start.sh`).
+Defaults when omitted: `max_input_tokens` 128000, `max_output_tokens` 16384, the
+supports flags `false`, `supports_function_calling` `true` (set it `false` to turn
+it off). Restart the limiter after editing (`./start.sh --stop && ./start.sh`).
 On the Goose side, `GOOSE_CONTEXT_LIMIT` (env or config.yaml) overrides the context
 limit for the main model regardless of `/model/info`.
+
+`/model/info` shape (LiteLLM-compatible):
+
+```json
+{"data":[{
+  "model_name": "goose-worker",
+  "litellm_params": {"model": "particle-ai/particle-1:free"},
+  "model_info": {
+    "id": "<sha256 of the alias>", "db_model": false, "mode": "chat",
+    "base_model": "particle-ai/particle-1:free",
+    "max_input_tokens": 1000000, "max_output_tokens": 16384,
+    "supports_prompt_caching": false, "supports_vision": false,
+    "supports_function_calling": true
+  }
+}]}
+```
+
+`id` is a hash of the alias (never a key); `GET /model/info?litellm_model_id=<id>`
+returns that one deployment, matching LiteLLM's filter.
 
 ## Run
 

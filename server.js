@@ -16,6 +16,7 @@
  */
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
@@ -105,25 +106,42 @@ function resolveModel(requested) {
 }
 
 /**
- * LiteLLM-compatible /model/info payload. Goose's LiteLLM provider
- * calls GET /model/info to install the model list; it reads
- * model_name and model_info.max_input_tokens / supports_vision /
+ * Stable deployment id, like LiteLLM's model_info.id (never the key).
+ * @param {string} name model alias
+ * @return {string} sha256 hex of the alias
+ */
+function modelId(name) {
+  return crypto.createHash('sha256').update(String(name)).digest('hex');
+}
+
+/**
+ * LiteLLM-compatible /model/info payload: {data:[{model_name,
+ * litellm_params, model_info:{id, db_model, mode, ...}}]}. Goose's
+ * LiteLLM provider calls GET /model/info to install the model list and
+ * reads model_name, model_info.max_input_tokens, supports_vision and
  * supports_prompt_caching.
+ * @param {string|null} onlyId optional litellm_model_id filter
  * @return {{data: Array<object>}}
  */
-function modelInfo() {
+function modelInfo(onlyId) {
   const data = [];
   for (const [name, m] of Object.entries(CFG.models || {})) {
+    const id = modelId(name);
+    if (onlyId && id !== onlyId) continue;
     data.push({
       model_name: name,
       litellm_params: { model: m.upstream_model || name },
       model_info: {
-        id: name,
+        id,
+        db_model: false,
+        mode: 'chat',
+        base_model: m.upstream_model || name,
         max_input_tokens: Number(m.max_input_tokens || 128000),
         max_output_tokens: Number(m.max_output_tokens || 16384),
         supports_prompt_caching: m.supports_prompt_caching === true,
         supports_vision: m.supports_vision === true,
-        mode: 'chat',
+        supports_function_calling:
+          m.supports_function_calling !== false,
       },
     });
   }
@@ -426,9 +444,11 @@ const server = http.createServer(async (req, res) => {
   });
 
   let p;
+  let query;
   try {
     const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     p = u.pathname.replace(/\/+$/, '') || '/';
+    query = u.searchParams;
   } catch {
     return sendError(res, 400, 'bad url', 'bad_request');
   }
@@ -469,7 +489,14 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' &&
       (p === '/model/info' || p === '/v1/model/info')) {
-      return sendJSON(res, 200, modelInfo());
+      const byId = query.get('litellm_model_id');
+      const info = modelInfo(byId);
+      if (byId && !info.data.length) {
+        return sendError(res, 400,
+          `Model id = ${byId} not found on litellm proxy`,
+          'not_found_error', 'MODEL_ID_NOT_FOUND');
+      }
+      return sendJSON(res, 200, info);
     }
     if (req.method === 'GET' && (p === '/v1/models' || p === '/models')) {
       return proxy('GET', req, res, '/models');

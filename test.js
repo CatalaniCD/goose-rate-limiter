@@ -291,7 +291,15 @@ async function e2e() {
     assert.strictEqual(mi.data[0].litellm_params.model, 'mock/model');
     assert.strictEqual(mi.data[0].model_info.max_input_tokens, 32000);
     assert.strictEqual(mi.data[0].model_info.supports_vision, true);
-    ok('/model/info → LiteLLM model list (model_name, model_info)');
+    assert(/^[0-9a-f]{64}$/.test(mi.data[0].model_info.id),
+      'model_info.id should be a sha256 hex id');
+    const mid = mi.data[0].model_info.id;
+    const one = JSON.parse(
+      (await get(PORT, '/model/info?litellm_model_id=' + mid)).body);
+    assert.strictEqual(one.data.length, 1, 'litellm_model_id filter');
+    const miss = await get(PORT, '/model/info?litellm_model_id=nope');
+    assert.strictEqual(miss.status, 400, 'unknown litellm_model_id → 400');
+    ok('/model/info → LiteLLM model list (model_name, model_info, id)');
 
     // 4 concurrent calls with rpm 2 / 1 s
     const t0 = Date.now();
