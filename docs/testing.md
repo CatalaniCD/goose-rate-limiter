@@ -91,7 +91,6 @@ Live checks outside the suite:
 
 - No CI workflow — the suite is run by hand (`node test.js`).
 - No test for the upstream-429 retry path (it needs a mock that answers 429).
-- No test for `RATE_LIMITER_KEY` (optional incoming auth).
 - No load/long-run test; the live numbers above are the only load evidence.
 - `blockedFor` / `schedulePump` are covered only indirectly (by the rpm & tpm
   unit tests).

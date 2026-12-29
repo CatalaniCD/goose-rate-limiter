@@ -4,7 +4,7 @@
 > what was done about them.
 
 - **Date:** 2026-12-28
-- **Scope:** `limiter.js`, `server.js`, `config.json`, `test.js`, `start.sh`
+- **Scope:** `limiter.js`, `server.js`, `config.yaml`, `yaml.js`, `test.js`, `start.sh`
 - **Verdict:** ship — 0 open Important findings
 
 ## Passes
@@ -28,8 +28,8 @@ Nit = style / naming.
 | 6 | bugs | Nit | `tokens_last_minute` in the e2e was asserted as 200 but the 1 s test window prunes earlier tokens (correct behaviour). | **fixed the test** — assert lifetime `tokens_total == 200`. |
 | 7 | security | Important | `OPENROUTER_API_KEY` must not enter the repo. | `.env` is in `.gitignore`, chmod 600, `.env.example` ships instead; `git check-ignore` confirms before the first commit. |
 | 8 | security | — | Incoming `Authorization` is ignored: the limiter always sends its own upstream key. Good (Goose never sees it). `http-referer` / `x-title` are forwarded. | accepted |
-| 9 | security | Nit | `/stats` and the proxy routes are open on `127.0.0.1` only; no size cap on the proxied body. | accepted for a localhost gateway; `RATE_LIMITER_KEY` exists if needed. Noted in testing.md gaps. |
-| 10 | security | Nit | `RATE_LIMITER_KEY` comparison is a plain `!==` (timing not constant). | accepted — localhost-only, optional |
+| 9 | security | Nit | `/stats` and the proxy routes are open on `127.0.0.1` only; no size cap on the proxied body. | accepted for a localhost gateway; noted in testing.md gaps. |
+| 10 | security | — | Client auth (`RATE_LIMITER_KEY`) removed: the limiter holds only `OPENROUTER_API_KEY`. | one key in the system; loopback-only listener |
 | 11 | compliance | — | R1–R15 of `spec.md`: port 4000 ✓, per-model buckets ✓, `*` default ✓, queue-then-429 ✓, alias rewrite ✓, URL+key at the limiter ✓, streaming ✓, usage counting ✓, 429 retry ✓, /health /stats /proxy ✓, zero deps ✓, optional key ✓, headers ✓. | all satisfied |
 | 12 | compliance | — | `plan.md` files match the diff; deltas recorded (summary.md, GOAL_CHECK.md, test tolerances, planner 404) | recorded |
 | 13 | compliance | Nit | `goose-planner` (`nvidia/nemotron-3-ultra-550b-a55b:free`) answers 404 from its provider. | **upstream**, not the limiter: the alias is rewritten and the call is counted (`served=1, tokens=22`). Left in the config; documented in the README. |

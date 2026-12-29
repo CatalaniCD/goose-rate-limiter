@@ -38,7 +38,7 @@ A dependency-free Node.js gateway that:
   `Retry-After`) after a bounded wait, so the agent is slowed, not broken;
 - holds an arbitrary number of models, with a `*` default bucket so an unknown
   model name is still limited;
-- owns the OpenRouter URL and API key (`config.json` + `.env`), rewriting the
+- owns the OpenRouter URL and API key (`config.yaml` + `.env`), rewriting the
   Goose model name (`goose-worker`) to the upstream id
   (`particle-ai/particle-1:free`).
 
@@ -65,4 +65,5 @@ A dependency-free Node.js gateway that:
 - Should the limiter later restrict which models on the key can be reached
   (allow-list instead of pass-through for unknown names)?
 - Persistent counters across restarts, or is in-memory enough (today: in-memory)?
-- Multi-tenant keys (one `RATE_LIMITER_KEY` per caller) if more than Goose uses it.
+- Multi-tenant keys if more than Goose uses it (dropped: the limiter holds only
+  `OPENROUTER_API_KEY`; the listener is loopback-only).

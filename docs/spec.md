@@ -20,12 +20,12 @@ request caching, a UI.
 |---|---|---|
 | R1 | The server listens on `127.0.0.1:4000` by default (configurable). | drop-in for the LiteLLM proxy; Goose config unchanged |
 | R2 | Limits are **per model name** as Goose sends it (`goose-worker`, `goose-planner`). | each model has its own quota on OpenRouter |
-| R3 | `rpm`, `tpm`, `max_parallel_requests` per model, from `config.json`. | mirrors `litellm_config.yaml` |
+| R3 | `rpm`, `tpm`, `max_parallel_requests` per model, from `config.yaml`. | mirrors `litellm_config.yaml` |
 | R4 | Unknown model name → the `*` default bucket (never unlimited). | fail safe, supports "many models" |
 | R5 | A request over a limit **waits** in a FIFO queue (max 60 s, max 200 deep) rather than failing. | an agent should be slowed, not broken |
 | R6 | Queue timeout/overflow → HTTP 429 with `Retry-After`. | the only hard failure |
 | R7 | `model` is rewritten to the upstream id before the call; the response is relayed unchanged. | Goose names ≠ OpenRouter ids |
-| R8 | The OpenRouter base URL and API key are read at the limiter (`config.json` → `upstream`, `.env` → `OPENROUTER_API_KEY`). | key never lives in Goose |
+| R8 | The OpenRouter base URL and API key are read at the limiter (`config.yaml` → `upstream`, `.env` → `OPENROUTER_API_KEY`). | key never lives in Goose |
 | R16 | `OPENROUTER_API_KEY` is **the** standard name and is always read as `process.env.OPENROUTER_API_KEY`; `env.js` loads `.env` into `process.env` (real env wins), and `start.sh` exports it before exec. | one key name, one read path |
 | R17 | All logging is JSON lines with a UTC `ts` in `logs/limiter.log` (next to the code): level, `rid`, access log; secrets redacted; 5 MB rotation. | one file, one timestamp standard |
 | R18 | Several keys via `OPENROUTER_API_KEYS`; requests go to the healthy key with the fewest in-flight (ties round-robin); 401/403/429/5xx cool a key down and retry another. Models unchanged. | more throughput per key, evenly spread |
@@ -35,7 +35,8 @@ request caching, a UI.
 | R11 | An upstream 429 returns the slot, waits `Retry-After` (or 1 s → 15 s backoff), retries twice. | the limiter must not wedge on an OpenRouter throttle |
 | R12 | `GET /health`, `GET /health/liveliness`, `GET /stats`; every other path is proxied untouched. | observability with no config |
 | R13 | Zero npm dependencies; Node stdlib only. | the phone has no build step |
-| R14 | Optional `RATE_LIMITER_KEY` → `Authorization: Bearer <key>` required on incoming calls. | if more than Goose uses it |
+| R14 | **No client-side key.** `RATE_LIMITER_KEY` was removed; `OPENROUTER_API_KEY` is the only secret the limiter holds, and incoming `Authorization` is ignored/replaced. | one key in the system, loopback-only listener |
+| R20 | Configuration is `config.yaml` (read by the zero-dependency `yaml.js`); a JSON file still parses when `RATE_LIMITER_CONFIG` points at one. | YAML in one file, no npm |
 | R15 | `x-ratelimit-queue-ms` and `x-ratelimit-model` response headers. | makes the wait visible |
 
 ## 3. Architecture
@@ -50,7 +51,7 @@ goose ──► server.js :4000 ──► https://openrouter.ai/api/v1
 |---|---|---|
 | `limiter.js` → `ModelLimiter` | state only: sliding rpm window, sliding tpm window, in-flight count, FIFO queue, stats | talk to the network |
 | `server.js` | HTTP: read body, resolve the model, `acquire()`, call upstream, relay, `release(tokens)`, `/health`, `/stats`, proxy | hold limit state |
-| `config.json` | listen, upstream, default, models, retry, queue | — |
+| `config.yaml` | listen, upstream, default, models, retry, queue | — |
 | `start.sh` | background start/stop, health wait, pid file | — |
 
 ## 4. The limiting algorithm
@@ -80,24 +81,43 @@ goose ──► server.js :4000 ──► https://openrouter.ai/api/v1
 Error shape: `{ "error": { "message", "type", "code", "model" } }`.
 429 carries `Retry-After` = `ceil(max_queue_ms/1000)`.
 
-## 6. Config (`config.json`)
+## 6. Config (`config.yaml`)
 
-```jsonc
-{
-  "listen":  { "host": "127.0.0.1", "port": 4000 },
-  "upstream":{ "base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY" },
-  "default": { "rpm": 19, "tpm": 500000, "max_parallel_requests": 2 },
-  "models":  {
-    "goose-worker":  { "upstream_model": "particle-ai/particle-1:free",            "rpm": 19, "tpm": 500000, "max_parallel_requests": 2 },
-    "goose-planner": { "upstream_model": "nvidia/nemotron-3-ultra-550b-a55b:free", "rpm": 19, "tpm": 500000, "max_parallel_requests": 2 }
-  },
-  "retry":   { "upstream_429_retries": 2, "backoff_ms": 1000, "max_backoff_ms": 15000 },
-  "queue":   { "poll_ms": 100, "max_queue_ms": 60000, "max_queue": 200 }
-}
+```yaml
+listen:
+  host: 127.0.0.1
+  port: 4000
+upstream:
+  base_url: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY
+default:
+  rpm: 19
+  tpm: 500000
+  max_parallel_requests: 2
+models:
+  goose-worker:
+    upstream_model: particle-ai/particle-1:free
+    rpm: 19
+    tpm: 500000
+    max_parallel_requests: 2
+    max_input_tokens: 1000000
+  goose-planner:
+    upstream_model: nvidia/nemotron-3-ultra-550b-a55b:free
+    rpm: 19
+    tpm: 500000
+    max_parallel_requests: 2
+retry:
+  upstream_429_retries: 5
+  backoff_ms: 3000
+  max_backoff_ms: 45000
+queue:
+  poll_ms: 100
+  max_queue_ms: 60000
+  max_queue: 200
 ```
 
-Env overrides: `PORT`, `HOST`, `RATE_LIMITER_CONFIG`, `OPENROUTER_BASE_URL`,
-`RATE_LIMITER_KEY`. `.env` is loaded without overriding an existing env var.
+Env overrides: `PORT`, `HOST`, `RATE_LIMITER_CONFIG`, `OPENROUTER_BASE_URL`.
+`.env` is loaded without overriding an existing env var.
 
 ## 7. Non-functional
 

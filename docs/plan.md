@@ -13,7 +13,7 @@
 |---|---|---|
 | `limiter.js` | new | `ModelLimiter` — rpm/tpm window, concurrency cap, FIFO queue, stats |
 | `server.js` | new | OpenAI-compatible HTTP gateway in front of OpenRouter |
-| `config.json` | new | listen, upstream, default, models, retry, queue |
+| `config.yaml` | new | listen, upstream, default, models, retry, queue |
 | `test.js` | new | dependency-free runner: 4 unit tests + 1 end-to-end (mock upstream) |
 | `start.sh` | new | background start/stop with a health wait |
 | `.env` | new (gitignored) | `OPENROUTER_API_KEY` |
@@ -29,7 +29,7 @@
 1. Read `../litellm/litellm_config.yaml` — model names, upstream ids, rpm 19 /
    tpm 500 000 / parallel 2, retry settings; read the `.env` key names.
 2. `limiter.js` — the state machine, no I/O.
-3. `config.json` — mirror the LiteLLM limits, port 4000 (drop-in).
+3. `config.yaml` — mirror the LiteLLM limits, port 4000 (drop-in).
 4. `server.js` — `/v1/chat/completions` (queue → upstream → count), streaming
    SSE relay with forced `include_usage`, upstream-429 retry, proxy for
    everything else, `/health`, `/stats`.

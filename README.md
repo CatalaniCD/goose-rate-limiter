@@ -10,8 +10,9 @@ goose  ──►  http://127.0.0.1:4000  ──►  https://openrouter.ai/api/v1
              (this server)                (OpenRouter URL + key live here)
 ```
 
-The OpenRouter base URL and API key are loaded **at the limiter** (config.json + .env),
-so Goose only ever knows the limiter.
+The OpenRouter base URL and API key are loaded **at the limiter** (config.yaml + .env),
+so Goose only ever knows the limiter — and the limiter holds no client-facing key:
+`OPENROUTER_API_KEY` is the only secret in the system.
 
 ---
 
@@ -23,11 +24,12 @@ so Goose only ever knows the limiter.
 | `env.js` | 93 | the only `.env` reader: `require('./env')` puts `.env` into `process.env` (real env wins). |
 | `logger.js` | 83 | JSON-line logging to `logs/limiter.log` with UTC `ts`, level, request id; secrets redacted. |
 | `keyring.js` | 147 | one key or many (`OPENROUTER_API_KEYS`), least-in-flight + round-robin spread, per-key cooldown. |
-| `server.js` | 492 | OpenAI-compatible HTTP server: limits `/v1/chat/completions`, proxies everything else, `/health`, `/stats`. |
-| `config.json` | 39 | listen host/port, upstream URL, default + per-model limits, retry, queue. |
-| `test.js` | 357 | dependency-free test runner: 8 unit tests + 1 end-to-end test (mock upstream). |
-| `start.sh` | 67 | start/stop the limiter in the background with a health wait; logs in `logs/`. |
-| `.env` | 27 | `OPENROUTER_API_KEY` (chmod 600), optional `OPENROUTER_API_KEYS`, `RATE_LIMITER_KEY`. |
+| `server.js` | 553 | OpenAI-compatible HTTP server: limits `/v1/chat/completions`, proxies everything else, `/health`, `/stats`, `/model/info`. |
+| `config.yaml` | 39 | listen host/port, upstream URL, default + per-model limits, retry, queue, per-model context/capabilities. |
+| `yaml.js` | 92 | ~90-line YAML reader (`parseYaml`) — enough for `config.yaml`, no npm. A JSON config is still accepted. |
+| `test.js` | 376 | dependency-free test runner: 8 unit tests + 1 end-to-end test (mock upstream). |
+| `start.sh` | 79 | start/stop the limiter in the background with a health wait; logs in `logs/`. |
+| `.env` | 24 | `OPENROUTER_API_KEY` (chmod 600), optional `OPENROUTER_API_KEYS`. |
 | `README.md` | this | |
 
 ## Docs
@@ -35,9 +37,9 @@ so Goose only ever knows the limiter.
 | artifact | what it holds |
 |---|---|
 | [`docs/intent.md`](docs/intent.md) | the problem, what is wanted, constraints, open questions |
-| [`docs/spec.md`](docs/spec.md) | R1–R18 requirements, architecture, API contract, config, acceptance |
+| [`docs/spec.md`](docs/spec.md) | R1–R20 requirements, architecture, API contract, config, acceptance |
 | [`docs/plan.md`](docs/plan.md) | files that change, order of work, risks, proof |
-| [`docs/testing.md`](docs/testing.md) | the 15 checks, evidence, gaps |
+| [`docs/testing.md`](docs/testing.md) | the 16 checks, evidence, gaps |
 | [`docs/review.md`](docs/review.md) | the bug / security / compliance passes and their findings |
 
 ## How it works
@@ -66,7 +68,7 @@ on an OpenRouter throttle.
 **Model aliases.** Goose sends `goose-worker` / `goose-planner`; the limiter rewrites
 `model` to the upstream id (`particle-ai/particle-1:free`,
 `nvidia/nemotron-3-ultra-550b-a55b:free`) before calling OpenRouter. Any model name
-Goose sends that is not in `config.json` goes to the `*` default bucket — still limited,
+Goose sends that is not in `config.yaml` goes to the `*` default bucket — still limited,
 passed straight through.
 
 ## Logging — `logs/limiter.log`
@@ -127,38 +129,77 @@ across keys. The models do not change: keys belong to the upstream.
 Response headers on a limited call: `x-ratelimit-queue-ms` (how long it waited in the
 queue) and `x-ratelimit-model` (the model name Goose asked for).
 
-## Add a model
+## Config — `config.yaml`
 
-Edit `config.json`:
+The whole configuration is one YAML file (`config.yaml`). A JSON file is still read
+if you point `RATE_LIMITER_CONFIG` at one — the parser checks for a leading `{`.
 
-```json
-{
-  "models": {
-    "goose-worker":  { "upstream_model": "particle-ai/particle-1:free",            "rpm": 19, "tpm": 500000, "max_parallel_requests": 2 },
-    "goose-planner": { "upstream_model": "nvidia/nemotron-3-ultra-550b-a55b:free", "rpm": 19, "tpm": 500000, "max_parallel_requests": 2 },
-    "goose-fast":    { "upstream_model": "meta-llama/llama-3.3-70b-instruct:free", "rpm": 10, "tpm": 200000, "max_parallel_requests": 1 }
-  }
-}
+```yaml
+listen:
+  host: 127.0.0.1
+  port: 4000
+upstream:
+  base_url: https://openrouter.ai/api/v1
+  api_key_env: OPENROUTER_API_KEY
+default:
+  rpm: 19
+  tpm: 500000
+  max_parallel_requests: 2
+models:
+  goose-worker:
+    upstream_model: particle-ai/particle-1:free
+    rpm: 19
+    tpm: 500000
+    max_parallel_requests: 2
+    max_input_tokens: 1000000
+  goose-planner:
+    upstream_model: nvidia/nemotron-3-ultra-550b-a55b:free
+    rpm: 19
+    tpm: 500000
+    max_parallel_requests: 2
+retry:
+  upstream_429_retries: 5
+  backoff_ms: 3000
+  max_backoff_ms: 45000
+queue:
+  poll_ms: 100
+  max_queue_ms: 60000
+  max_queue: 200
 ```
 
-then `./start.sh --stop && ./start.sh`. `"default"` is the bucket for any other model
-name (so an unknown model is still limited, never unlimited).
+## Add a model
+
+Add an entry under `models:` in `config.yaml`:
+
+```yaml
+  goose-fast:
+    upstream_model: meta-llama/llama-3.3-70b-instruct:free
+    rpm: 10
+    tpm: 200000
+    max_parallel_requests: 1
+```
+
+then `./start.sh --stop && ./start.sh`. `default:` is the bucket for any other model
+name (so an unknown model is still limited, never unlimited). `yaml.js` is a small
+reader, not a full YAML implementation: nested mappings, scalars, quoted strings,
+comments and inline `{...}` / `[...]` values.
 
 ### Context size and capabilities (`/model/info`)
 
 Goose's LiteLLM provider calls `GET /model/info` to install the models and reads
 `model_info.max_input_tokens`, `supports_vision` and `supports_prompt_caching`. Set
-them per model in `config.json`:
+them per model in `config.yaml`:
 
-```json
-"goose-worker": {
-  "upstream_model": "particle-ai/particle-1:free",
-  "rpm": 19, "tpm": 500000, "max_parallel_requests": 2,
-  "max_input_tokens": 1000000,
-  "max_output_tokens": 16384,
-  "supports_vision": false,
-  "supports_prompt_caching": false
-}
+```yaml
+  goose-worker:
+    upstream_model: particle-ai/particle-1:free
+    rpm: 19
+    tpm: 500000
+    max_parallel_requests: 2
+    max_input_tokens: 1000000     # the real window for particle-1, not 128k
+    max_output_tokens: 16384
+    supports_vision: false
+    supports_prompt_caching: false
 ```
 
 Defaults when omitted: `max_input_tokens` 128000, `max_output_tokens` 16384, the
@@ -203,8 +244,11 @@ curl -s http://127.0.0.1:4000/stats  | jq
 
 ```
 OPENROUTER_API_KEY="sk-or-…"
-# RATE_LIMITER_KEY="change-me"    # optional: require Bearer <key> from clients
 ```
+
+That is the only key: there is **no client-side key**. Requests from Goose (or anything
+else on the loopback interface) need no `Authorization` header — the limiter replaces it
+with the OpenRouter key before forwarding. `RATE_LIMITER_KEY` is gone.
 
 Two rules, enforced by `env.js` (and by `start.sh` before it execs node):
 
@@ -217,8 +261,8 @@ Two rules, enforced by `env.js` (and by `start.sh` before it execs node):
 `Authorization: Bearer <key>` upstream on every call. The incoming request's
 `Authorization` header is never forwarded (Goose never sees the key).
 
-Env overrides: `PORT`, `HOST`, `RATE_LIMITER_CONFIG`, `OPENROUTER_BASE_URL`,
-`RATE_LIMITER_KEY`, `RATE_LIMITER_ENV_FILE` (default `./.env`),
+Env overrides: `PORT`, `HOST`, `RATE_LIMITER_CONFIG` (default `./config.yaml`),
+`OPENROUTER_BASE_URL`, `RATE_LIMITER_ENV_FILE` (default `./.env`),
 `UPSTREAM_TIMEOUT_MS` (default 120000), `LOG_LEVEL`, `RATE_LIMITER_LOG_DIR`,
 `RATE_LIMITER_LOG_MAX_BYTES`.
 
@@ -242,7 +286,7 @@ needed beyond the host above — the limiter is the gateway. `../start_stack.sh`
 the limiter by default (`GW_LITELLM=1 ./start_stack.sh` restores LiteLLM).
 
 To run the limiter on a different port (leaving LiteLLM on 4000), set `listen.port`
-in `config.json` (e.g. 4001) and `LITELLM_HOST: http://localhost:4001/`.
+in `config.yaml` (e.g. 4001) and `LITELLM_HOST: http://localhost:4001/`.
 
 ## Tests
 
@@ -293,7 +337,8 @@ goose-rate-limiter/
 ├── keyring.js        # one or many keys: least-in-flight + round-robin, cooldown
 ├── logger.js         # UTC ISO-8601 JSON lines → logs/limiter.log, redacted
 ├── server.js         # the HTTP gateway (limits, proxy, /health, /stats)
-├── config.json       # listen, upstream, models, retry, queue
+├── config.yaml       # listen, upstream, models, retry, queue
+├── yaml.js           # tiny YAML reader for config.yaml (no npm)
 ├── .env.example      # copy to .env (gitignored)
 ├── test.js           # node test.js → 16/16
 ├── start.sh          # start/stop in the background

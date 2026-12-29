@@ -24,20 +24,32 @@ const { ModelLimiter } = require('./limiter');
 const { env, envSource, ENV_FILE } = require('./env');
 const log = require('./logger');
 const { KeyRing, parseKeys } = require('./keyring');
+const { parseYaml } = require('./yaml');
 
 const DIR = __dirname;
 
 // ---------- config ----------
 /**
- * Read and sanity-check config.json.
+ * Parse config text: JSON when it looks like JSON, else YAML.
+ * @param {string} raw file contents
+ * @return {object} the parsed config
+ */
+function parseConfig(raw) {
+  const t = raw.trim();
+  if (t.startsWith('{')) return JSON.parse(raw);
+  return parseYaml(raw);
+}
+
+/**
+ * Read and sanity-check config.yaml.
  * @return {object} the parsed config
  */
 function loadConfig() {
   const file = process.env.RATE_LIMITER_CONFIG ||
-    path.join(DIR, 'config.json');
+    path.join(DIR, 'config.yaml');
   let cfg;
   try {
-    cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
+    cfg = parseConfig(fs.readFileSync(file, 'utf8'));
   } catch (e) {
     throw new Error(`cannot read config ${file}: ${e.message}`);
   }
@@ -66,7 +78,6 @@ const HOST = env('HOST', CFG.listen.host || '127.0.0.1');
 const UPSTREAM = env('OPENROUTER_BASE_URL', CFG.upstream.base_url)
   .replace(/\/+$/, '');
 const UPSTREAM_TIMEOUT_MS = Number(env('UPSTREAM_TIMEOUT_MS', 120000));
-const REQUIRE_KEY = env('RATE_LIMITER_KEY', '');
 const RETRY = CFG.retry || {};
 const QUEUE = CFG.queue || {};
 
@@ -451,14 +462,6 @@ const server = http.createServer(async (req, res) => {
     query = u.searchParams;
   } catch {
     return sendError(res, 400, 'bad url', 'bad_request');
-  }
-
-  if (REQUIRE_KEY) {
-    const got = (req.headers.authorization || '')
-      .replace(/^Bearer\s+/i, '');
-    if (got !== REQUIRE_KEY) {
-      return sendError(res, 401, 'unauthorized', 'auth_error');
-    }
   }
 
   try {

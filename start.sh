@@ -5,17 +5,29 @@
 #   ./start.sh --foreground run in this terminal (Ctrl-C stops)
 #   ./start.sh --stop       stop the background one
 #
-# Port: $PORT, or listen.port in config.json (default 4000 — the address Goose
+# Port: $PORT, or listen.port in config.yaml (default 4000 — the address Goose
 # already points at, so the limiter is a drop-in for the LiteLLM proxy).
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG="${RATE_LIMITER_LOG:-$DIR/logs/limiter.out.log}"
 PIDFILE="${RATE_LIMITER_PIDFILE:-$DIR/logs/limiter.pid}"
-CFG="${RATE_LIMITER_CONFIG:-$DIR/config.json}"
+CFG="${RATE_LIMITER_CONFIG:-$DIR/config.yaml}"
 
-PORT="${PORT:-$(node -e "console.log(require(process.argv[1]).listen.port)" "$CFG")}"
-HOST="${HOST:-$(node -e "console.log(require(process.argv[1]).listen.host)" "$CFG")}"
+# listen.host / listen.port from config.yaml (or config.json — same parser as
+# server.js, so a YAML file needs no npm and the JSON shape still works).
+eval "$(node -e '
+  const fs = require("fs"), path = require("path");
+  const raw = fs.readFileSync(process.argv[1], "utf8");
+  const cfg = raw.trim().startsWith("{") ? JSON.parse(raw)
+    : require(path.join(process.argv[2], "yaml.js")).parseYaml(raw);
+  const l = cfg.listen || {};
+  console.log("CFG_HOST=" + JSON.stringify(String(l.host || "127.0.0.1")));
+  console.log("CFG_PORT=" + JSON.stringify(String(l.port || 4000)));
+' "$CFG" "$DIR" 2>/dev/null || echo 'CFG_HOST="127.0.0.1"; CFG_PORT="4000"')"
+
+PORT="${PORT:-$CFG_PORT}"
+HOST="${HOST:-$CFG_HOST}"
 BASE="http://$HOST:$PORT"
 
 up() { curl -s -m 3 "$BASE/health" >/dev/null 2>&1; }
