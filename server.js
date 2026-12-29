@@ -22,6 +22,7 @@ const { ModelLimiter } = require('./limiter');
 const DIR = __dirname;
 
 // ---------- .env ----------
+const FROM_ENVFILE = new Set();
 function loadEnv(file) {
   if (!fs.existsSync(file)) return;
   for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
@@ -29,7 +30,7 @@ function loadEnv(file) {
     if (!m) continue;
     let v = m[2].trim();
     if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-    if (!(m[1] in process.env)) process.env[m[1]] = v;
+    if (!(m[1] in process.env)) { process.env[m[1]] = v; FROM_ENVFILE.add(m[1]); }
   }
 }
 loadEnv(path.join(DIR, '.env'));
@@ -267,8 +268,12 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+const API_KEY_ENV = CFG.upstream.api_key_env || 'OPENROUTER_API_KEY';
 if (!API_KEY) {
-  console.error('OPENROUTER_API_KEY is not set (env or .env).  Starting anyway — calls will fail 401 upstream.');
+  console.error(`${API_KEY_ENV} is not set (env or .env).  Starting anyway — calls will fail 401 upstream.`);
+} else {
+  const source = FROM_ENVFILE.has(API_KEY_ENV) ? '.env' : 'process.env';
+  console.log(`[auth] ${API_KEY_ENV} loaded from ${source} (${API_KEY.length} chars, ${API_KEY.slice(0, 6)}…)`);
 }
 server.listen(PORT, HOST, () => {
   console.log(`goose-rate-limiter listening on http://${HOST}:${PORT} → ${UPSTREAM}`);
