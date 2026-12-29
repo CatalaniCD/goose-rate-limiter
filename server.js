@@ -18,30 +18,23 @@ const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
 const { ModelLimiter } = require('./limiter');
+// env.js loads ./.env into process.env on require (never overriding a real env
+// var).  Must come before anything below reads process.env.*
+const { env, envSource, ENV_FILE } = require('./env');
 
 const DIR = __dirname;
 
-// ---------- .env ----------
-const FROM_ENVFILE = new Set();
-function loadEnv(file) {
-  if (!fs.existsSync(file)) return;
-  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/);
-    if (!m) continue;
-    let v = m[2].trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-    if (!(m[1] in process.env)) { process.env[m[1]] = v; FROM_ENVFILE.add(m[1]); }
-  }
-}
-loadEnv(path.join(DIR, '.env'));
-
 // ---------- config ----------
 const CFG = JSON.parse(fs.readFileSync(process.env.RATE_LIMITER_CONFIG || path.join(DIR, 'config.json'), 'utf8'));
-const PORT = Number(process.env.PORT || CFG.listen.port || 4001);
-const HOST = process.env.HOST || CFG.listen.host || '127.0.0.1';
-const UPSTREAM = (process.env.OPENROUTER_BASE_URL || CFG.upstream.base_url).replace(/\/+$/, '');
-const API_KEY = process.env[CFG.upstream.api_key_env || 'OPENROUTER_API_KEY'];
-const REQUIRE_KEY = process.env.RATE_LIMITER_KEY || '';       // optional incoming-key check
+const PORT = Number(env('PORT', CFG.listen.port || 4001));
+const HOST = env('HOST', CFG.listen.host || '127.0.0.1');
+const UPSTREAM = env('OPENROUTER_BASE_URL', CFG.upstream.base_url).replace(/\/+$/, '');
+// The one standard name for the OpenRouter key: process.env.OPENROUTER_API_KEY.
+// (`config.json → upstream.api_key_env` may alias it; anything else is warned.)
+const API_KEY_ENV = CFG.upstream.api_key_env || 'OPENROUTER_API_KEY';
+let API_KEY = process.env.OPENROUTER_API_KEY || '';
+if (!API_KEY && API_KEY_ENV !== 'OPENROUTER_API_KEY') API_KEY = process.env[API_KEY_ENV] || '';
+const REQUIRE_KEY = env('RATE_LIMITER_KEY', '');              // optional incoming-key check
 const RETRY = CFG.retry || {};
 const QUEUE = CFG.queue || {};
 
@@ -268,12 +261,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const API_KEY_ENV = CFG.upstream.api_key_env || 'OPENROUTER_API_KEY';
 if (!API_KEY) {
-  console.error(`${API_KEY_ENV} is not set (env or .env).  Starting anyway — calls will fail 401 upstream.`);
+  console.error(`OPENROUTER_API_KEY is not set in process.env or ${ENV_FILE}.  Starting anyway — calls will fail 401 upstream.`);
 } else {
-  const source = FROM_ENVFILE.has(API_KEY_ENV) ? '.env' : 'process.env';
-  console.log(`[auth] ${API_KEY_ENV} loaded from ${source} (${API_KEY.length} chars, ${API_KEY.slice(0, 6)}…)`);
+  console.log(`[auth] OPENROUTER_API_KEY loaded from ${envSource('OPENROUTER_API_KEY')} (${API_KEY.length} chars, ${API_KEY.slice(0, 6)}…)`);
 }
 server.listen(PORT, HOST, () => {
   console.log(`goose-rate-limiter listening on http://${HOST}:${PORT} → ${UPSTREAM}`);

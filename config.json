@@ -27,9 +27,9 @@
     }
   },
   "retry": {
-    "upstream_429_retries": 2,
-    "backoff_ms": 1000,
-    "max_backoff_ms": 15000
+    "upstream_429_retries": 5,
+    "backoff_ms": 3000,
+    "max_backoff_ms": 45000
   },
   "queue": {
     "poll_ms": 100,

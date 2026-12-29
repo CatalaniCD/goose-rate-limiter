@@ -28,7 +28,23 @@ fi
 
 if up; then echo "rate limiter already listening on $BASE"; exit 0; fi
 
-[[ -f "$DIR/.env" ]] || echo "warning: $DIR/.env missing — OPENROUTER_API_KEY must be in the environment" >&2
+# .env → process.env for the launcher AND the server (standard: OPENROUTER_API_KEY).
+# A variable already exported in the shell wins (same rule as env.js).
+ENV_FILE="${RATE_LIMITER_ENV_FILE:-$DIR/.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    line="${line#export }"
+    key="${line%%=*}"; val="${line#*=}"
+    key="${key//[[:space:]]/}"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
+    [[ -n "${!key:-}" ]] && continue          # shell env wins
+    export "$key=$val"
+  done < "$ENV_FILE"
+else
+  echo "warning: $ENV_FILE missing — OPENROUTER_API_KEY must be in the environment" >&2
+fi
 
 if [[ "${1:-}" == "--foreground" ]]; then
   exec env PORT="$PORT" RATE_LIMITER_CONFIG="$CFG" node "$DIR/server.js"

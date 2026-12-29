@@ -26,6 +26,7 @@ request caching, a UI.
 | R6 | Queue timeout/overflow → HTTP 429 with `Retry-After`. | the only hard failure |
 | R7 | `model` is rewritten to the upstream id before the call; the response is relayed unchanged. | Goose names ≠ OpenRouter ids |
 | R8 | The OpenRouter base URL and API key are read at the limiter (`config.json` → `upstream`, `.env` → `OPENROUTER_API_KEY`). | key never lives in Goose |
+| R16 | `OPENROUTER_API_KEY` is **the** standard name and is always read as `process.env.OPENROUTER_API_KEY`; `env.js` loads `.env` into `process.env` (real env wins), and `start.sh` exports it before exec. | one key name, one read path |
 | R9 | `stream: true` is relayed as SSE; `stream_options.include_usage` is forced; tokens are read from the usage frame. | streaming is the common case for Goose |
 | R10 | Tokens are counted from the upstream `usage`; fallback `chars/4`. | quota must be honest |
 | R11 | An upstream 429 returns the slot, waits `Retry-After` (or 1 s → 15 s backoff), retries twice. | the limiter must not wedge on an OpenRouter throttle |

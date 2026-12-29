@@ -12,6 +12,40 @@ const results = [];
 function ok(name) { results.push(['ok', name]); console.log('  ok  ' + name); }
 function fail(name, e) { results.push(['FAIL', name]); console.log('  FAIL ' + name + ' — ' + e.message); }
 
+function unitEnv() {
+  // env.js: .env → process.env, real env wins, `export`/quotes/comments handled.
+  const { parseEnv, loadEnv, envSource } = require('./env');
+  const p = parseEnv([
+    '# a comment',
+    'A="quoted value"',
+    "B='single'",
+    'export C=plain   # trailing comment',
+    'NOT A KEY',
+  ].join('\n'));
+  assert.strictEqual(p.A, 'quoted value');
+  assert.strictEqual(p.B, 'single');
+  assert.strictEqual(p.C, 'plain');
+  assert.deepStrictEqual(Object.keys(p).sort(), ['A', 'B', 'C']);
+
+  const tmp = path.join(__dirname, '.env.test-tmp');
+  fs.writeFileSync(tmp, 'ENV_TEST_FROM_FILE=yes\nENV_TEST_PRESET=file\n');
+  process.env.ENV_TEST_PRESET = 'shell';
+  delete process.env.ENV_TEST_FROM_FILE;
+  try {
+    loadEnv(tmp);
+    assert.strictEqual(process.env.ENV_TEST_FROM_FILE, 'yes', '.env did not reach process.env');
+    assert.strictEqual(process.env.ENV_TEST_PRESET, 'shell', 'real env was overridden by .env');
+    assert.strictEqual(envSource('ENV_TEST_FROM_FILE'), '.env');
+    assert.strictEqual(envSource('ENV_TEST_PRESET'), 'process.env');
+    assert.strictEqual(envSource('ENV_TEST_MISSING'), 'unset');
+    ok('env.js → .env lands in process.env, real env wins, quotes/comments parsed');
+  } finally {
+    delete process.env.ENV_TEST_FROM_FILE;
+    delete process.env.ENV_TEST_PRESET;
+    fs.unlinkSync(tmp);
+  }
+}
+
 async function unitRpm() {
   const l = new ModelLimiter('t', { rpm: 2, window_ms: 1000, max_queue_ms: 15000 });
   const t0 = Date.now();
@@ -180,6 +214,7 @@ async function e2e() {
 
 (async () => {
   console.log('unit:');
+  try { unitEnv(); } catch (e) { fail('env', e); }
   try { await unitRpm(); } catch (e) { fail('rpm', e); }
   try { await unitConcurrency(); } catch (e) { fail('concurrency', e); }
   try { await unitTpm(); } catch (e) { fail('tpm', e); }

@@ -20,6 +20,7 @@ so Goose only ever knows the limiter.
 | file | lines | what it is |
 |---|---:|---|
 | `limiter.js` | ~150 | `ModelLimiter` — pure in-memory state: rpm window, tpm window, max parallel, FIFO queue. No I/O. |
+| `env.js` | ~70 | the only `.env` reader: `require('./env')` puts `.env` into `process.env` (real env wins). |
 | `server.js` | 276 | OpenAI-compatible HTTP server: limits `/v1/chat/completions`, proxies everything else, `/health`, `/stats`. |
 | `config.json` | 38 | listen host/port, upstream URL, default + per-model limits, retry, queue. |
 | `test.js` | 192 | dependency-free test runner: 4 unit tests + 1 end-to-end test (mock upstream). |
@@ -107,15 +108,28 @@ curl -s http://127.0.0.1:4000/health | jq
 curl -s http://127.0.0.1:4000/stats  | jq
 ```
 
-`.env` holds the key (same name as the LiteLLM `.env`, so it can be copied or symlinked):
+### Env — one standard: `process.env.OPENROUTER_API_KEY`
+
+`.env` is a mirror of `.env.example` (chmod 600, gitignored) and holds the key:
 
 ```
 OPENROUTER_API_KEY="sk-or-…"
 # RATE_LIMITER_KEY="change-me"    # optional: require Bearer <key> from clients
 ```
 
+Two rules, enforced by `env.js` (and by `start.sh` before it execs node):
+
+1. `.env` is **loaded into `process.env`**, never read directly by the code — every
+   reader does `process.env.OPENROUTER_API_KEY`.
+2. A variable already set in the real environment **wins** over `.env`
+   (an empty string counts as unset).
+
+`server.js` → `API_KEY = process.env.OPENROUTER_API_KEY` and sends
+`Authorization: Bearer <key>` upstream on every call. The incoming request's
+`Authorization` header is never forwarded (Goose never sees the key).
+
 Env overrides: `PORT`, `HOST`, `RATE_LIMITER_CONFIG`, `OPENROUTER_BASE_URL`,
-`RATE_LIMITER_KEY`.
+`RATE_LIMITER_KEY`, `RATE_LIMITER_ENV_FILE` (default `./.env`).
 
 ## Wiring Goose
 
@@ -179,6 +193,7 @@ tokens=22`), and `GET /v1/models` (proxied, 460 models) still lists it.
 ```
 goose-rate-limiter/
 ├── limiter.js        # the state machine (rpm / tpm / parallel / queue)
+├── env.js            # the only .env reader → process.env (OPENROUTER_API_KEY)
 ├── server.js         # the HTTP gateway
 ├── config.json       # listen, upstream, models, retry, queue
 ├── .env.example      # copy to .env (gitignored)

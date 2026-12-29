@@ -4,7 +4,7 @@
 > what is still uncovered.
 
 - **Date:** 2026-12-28
-- **Command:** `node test.js` → exit 0, **12/12 passed**
+- **Command:** `node test.js` → exit 0, **13/13 passed**
 - **Dependencies:** none (Node stdlib only: `assert`, `http`, `child_process`)
 
 ## Strategy
@@ -24,6 +24,7 @@ assertions are "took at least ~1 window" plus generous upper bounds.
 
 | # | test | asserts |
 |---|---|---|
+| 0 | `unitEnv` | `env.js` parses quotes / `export` / comments and puts `.env` into `process.env` without overriding a real env var (`envSource()` says `.env` vs `process.env`) |
 | 1 | `unitRpm` | 4 `acquire()` at rpm 2 take ≥ 1 s (and < 15 s) — the 3rd waits for the window to roll |
 | 2 | `unitConcurrency` | `max_parallel_requests: 1` → peak in-flight is exactly 1 |
 | 3 | `unitTpm` | after 1 000 tokens in a 1 000-token window, the next acquire waits ≥ 0.8 s |
@@ -56,6 +57,7 @@ thresholds are loose (dt < 15 s) and the health wait is a loop, not a sleep.
 
 ```
 unit:
+  ok  env.js → .env lands in process.env, real env wins, quotes/comments parsed
   ok  rpm 2 → 4 requests in 1009 ms
   ok  max_parallel_requests 1 → never 2 in flight
   ok  tpm 1000 → waits 1008 ms once the window is full
@@ -70,7 +72,7 @@ e2e:
   ok  stream=true → SSE relayed, [DONE] seen
   ok  stream usage counted from the SSE usage chunk: +77 tokens
 
-12/12 passed
+13/13 passed
 ```
 
 Live checks outside the suite:
