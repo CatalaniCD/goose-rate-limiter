@@ -1,16 +1,17 @@
 'use strict';
 /**
- * server.js — a small OpenAI-compatible rate limiter in front of OpenRouter.
+ * server.js — OpenAI-compatible rate limiter in front of OpenRouter.
  *
- *   goose  →  this server (127.0.0.1:4001)  →  https://openrouter.ai/api/v1
+ *   goose → 127.0.0.1:4000 (this server) → https://openrouter.ai/api/v1
  *
- * Per-model: requests/minute, tokens/minute, max parallel requests, and a FIFO
- * queue that waits instead of failing.
+ * Per-model: requests/minute, tokens/minute, max parallel requests, and
+ * a FIFO queue that waits instead of failing. Several OpenRouter keys
+ * (OPENROUTER_API_KEYS) are spread round-robin across requests.
  *
- * Routes:  POST /v1/chat/completions   (limited)
- *          GET  /v1/models             (proxied)
- *          GET  /health  ·  GET /stats (local)
- *          *                           (proxied, untouched)
+ * Routes: POST /v1/chat/completions  (limited)
+ *         GET  /v1/models            (proxied)
+ *         GET  /health · /stats      (local)
+ *         *                          (proxied, untouched)
  */
 const http = require('http');
 const https = require('https');
@@ -18,54 +19,112 @@ const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
 const { ModelLimiter } = require('./limiter');
-// env.js loads ./.env into process.env on require (never overriding a real env
-// var).  Must come before anything below reads process.env.*
 const { env, envSource, ENV_FILE } = require('./env');
+const log = require('./logger');
+const { KeyRing, parseKeys } = require('./keyring');
 
 const DIR = __dirname;
 
 // ---------- config ----------
-const CFG = JSON.parse(fs.readFileSync(process.env.RATE_LIMITER_CONFIG || path.join(DIR, 'config.json'), 'utf8'));
-const PORT = Number(env('PORT', CFG.listen.port || 4001));
+/**
+ * Read and sanity-check config.json.
+ * @return {object} the parsed config
+ */
+function loadConfig() {
+  const file = process.env.RATE_LIMITER_CONFIG ||
+    path.join(DIR, 'config.json');
+  let cfg;
+  try {
+    cfg = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (e) {
+    throw new Error(`cannot read config ${file}: ${e.message}`);
+  }
+  const port = cfg.listen && cfg.listen.port;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('config: listen.port must be an integer 1..65535');
+  }
+  if (!cfg.upstream || typeof cfg.upstream.base_url !== 'string') {
+    throw new Error('config: upstream.base_url is required');
+  }
+  for (const k of ['rpm', 'tpm', 'max_parallel_requests', 'window_ms']) {
+    const v = (cfg.default || {})[k];
+    if (v !== undefined && !Number.isFinite(v)) {
+      throw new Error(`config: default.${k} must be a number`);
+    }
+  }
+  if (cfg.models !== undefined && typeof cfg.models !== 'object') {
+    throw new Error('config: models must be an object');
+  }
+  return cfg;
+}
+
+const CFG = loadConfig();
+const PORT = Number(env('PORT', CFG.listen.port));
 const HOST = env('HOST', CFG.listen.host || '127.0.0.1');
-const UPSTREAM = env('OPENROUTER_BASE_URL', CFG.upstream.base_url).replace(/\/+$/, '');
-// The one standard name for the OpenRouter key: process.env.OPENROUTER_API_KEY.
-// (`config.json → upstream.api_key_env` may alias it; anything else is warned.)
-const API_KEY_ENV = CFG.upstream.api_key_env || 'OPENROUTER_API_KEY';
-let API_KEY = process.env.OPENROUTER_API_KEY || '';
-if (!API_KEY && API_KEY_ENV !== 'OPENROUTER_API_KEY') API_KEY = process.env[API_KEY_ENV] || '';
-const REQUIRE_KEY = env('RATE_LIMITER_KEY', '');              // optional incoming-key check
+const UPSTREAM = env('OPENROUTER_BASE_URL', CFG.upstream.base_url)
+  .replace(/\/+$/, '');
+const UPSTREAM_TIMEOUT_MS = Number(env('UPSTREAM_TIMEOUT_MS', 120000));
+const REQUIRE_KEY = env('RATE_LIMITER_KEY', '');
 const RETRY = CFG.retry || {};
 const QUEUE = CFG.queue || {};
 
+// OpenRouter keys: OPENROUTER_API_KEY (the standard) or OPENROUTER_API_KEYS
+const KEYS = parseKeys();
+const RING = new KeyRing(KEYS);
+
 // ---------- limiters ----------
 const limiters = new Map();
+
 function limiterFor(key, cfg) {
   if (!limiters.has(key)) {
-    const merged = Object.assign({}, CFG.default || {}, cfg || {},
-      { window_ms: QUEUE.window_ms, max_queue_ms: QUEUE.max_queue_ms, max_queue: QUEUE.max_queue });
+    const merged = Object.assign({}, CFG.default || {}, cfg || {}, {
+      window_ms: QUEUE.window_ms,
+      max_queue_ms: QUEUE.max_queue_ms,
+      max_queue: QUEUE.max_queue,
+    });
     limiters.set(key, new ModelLimiter(key, merged));
   }
   return limiters.get(key);
 }
-for (const [name, m] of Object.entries(CFG.models || {})) limiterFor(name, m);
+for (const [name, m] of Object.entries(CFG.models || {})) {
+  limiterFor(name, m);
+}
 limiterFor('*', CFG.default);
 
 function resolveModel(requested) {
-  const m = (CFG.models || {})[requested];
-  if (m) return { limiter: limiterFor(requested, m), upstreamModel: m.upstream_model || requested };
+  const models = CFG.models || {};
+  if (Object.hasOwn(models, requested)) {
+    const m = models[requested];
+    return {
+      limiter: limiterFor(requested, m),
+      upstreamModel: m.upstream_model || requested,
+    };
+  }
   return { limiter: limiters.get('*'), upstreamModel: requested };
 }
 
 // keep the queue moving as windows expire
-setInterval(() => { for (const l of limiters.values()) if (l.queue.length) l.pump(); },
-  QUEUE.poll_ms || 100).unref();
+setInterval(() => {
+  for (const l of limiters.values()) {
+    if (l.queue.length) l.pump();
+  }
+}, QUEUE.poll_ms || 100).unref();
 
 // ---------- helpers ----------
 function sendJSON(res, code, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.writeHead(code, {
+    'content-type': 'application/json',
+    'content-length': Buffer.byteLength(body),
+    'cache-control': 'no-store',
+  });
   res.end(body);
+}
+
+function sendError(res, code, message, type, errCode) {
+  return sendJSON(res, code, {
+    error: { message, type, code: errCode || type },
+  });
 }
 
 function readBody(req) {
@@ -77,28 +136,37 @@ function readBody(req) {
   });
 }
 
-function estimateTokens(text) { return Math.max(1, Math.ceil((text || '').length / 4)); }
+function readAll(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', (c) => chunks.push(c));
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+  });
+}
 
-function upstreamHeaders(incoming) {
-  const h = { 'content-type': 'application/json', authorization: `Bearer ${API_KEY}` };
+function estimateTokens(text) {
+  return Math.max(1, Math.ceil((text || '').length / 4));
+}
+
+function usageTokens(json) {
+  const u = json && json.usage;
+  if (!u) return 0;
+  if (u.total_tokens) return u.total_tokens;
+  return (u.prompt_tokens || 0) + (u.completion_tokens || 0);
+}
+
+function getUpstreamHeaders(key, incoming) {
+  const h = { 'content-type': 'application/json' };
+  if (key) h.authorization = `Bearer ${key}`;
   if (incoming['http-referer']) h['http-referer'] = incoming['http-referer'];
   if (incoming['x-title']) h['x-title'] = incoming['x-title'];
   return h;
 }
 
-/** one call to the upstream.  Resolves {status, headers, body|stream} */
-function callUpstream(method, urlPath, headers, bodyStr) {
-  return new Promise((resolve, reject) => {
-    const u = new URL(UPSTREAM + urlPath);
-    const lib = u.protocol === 'https:' ? https : http;
-    const req = lib.request(u, { method, headers }, (up) => resolve({ up }));
-    req.on('error', reject);
-    if (bodyStr) req.write(bodyStr);
-    req.end();
-  });
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
 }
-
-function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 function retryAfterMs(up) {
   const ra = up.headers['retry-after'];
@@ -109,105 +177,177 @@ function retryAfterMs(up) {
   return isNaN(t) ? null : Math.max(0, t - Date.now());
 }
 
+/** One call to the upstream. Resolves {status, headers, body|stream}. */
+function callUpstream(method, urlPath, headers, bodyStr) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(UPSTREAM + urlPath);
+    const lib = u.protocol === 'https:' ? https : http;
+    const req = lib.request(u, { method, headers }, (up) => resolve({ up }));
+    req.setTimeout(UPSTREAM_TIMEOUT_MS, () => {
+      req.destroy(new Error('upstream timeout'));
+    });
+    req.on('error', reject);
+    if (bodyStr) req.write(bodyStr);
+    req.end();
+  });
+}
+
 // ---------- the limited endpoint ----------
-async function handleChat(req, res) {
+function relayStream(upRes, res, limiter, entry, waited, requested) {
+  res.writeHead(upRes.statusCode, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+    connection: 'keep-alive',
+    'x-ratelimit-queue-ms': String(waited | 0),
+    'x-ratelimit-model': requested,
+  });
+  let chars = 0;
+  let usage = 0;
+  let buf = '';
+  let released = false;
+  const finish = (n) => {
+    if (released) return;
+    released = true;
+    RING.release(entry, { status: upRes.statusCode });
+    limiter.release(n);
+  };
+  upRes.on('data', (chunk) => {
+    chars += chunk.length;
+    res.write(chunk);
+    buf += chunk.toString('utf8');
+    let i;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line.startsWith('data:')) continue;
+      const d = line.slice(5).trim();
+      if (!d || d === '[DONE]') continue;
+      try {
+        const j = JSON.parse(d);
+        if (j.usage && j.usage.total_tokens) usage = j.usage.total_tokens;
+      } catch { /* partial frame */ }
+    }
+  });
+  upRes.on('end', () => {
+    res.end();
+    finish(usage || Math.max(1, Math.ceil(chars / 4)));
+  });
+  upRes.on('error', () => {
+    try { res.end(); } catch { /* already closed */ }
+    finish(0);
+  });
+  res.on('close', () => {
+    if (res.writableEnded) return;
+    upRes.destroy();
+    finish(usage || Math.max(1, Math.ceil(chars / 4)));
+  });
+}
+
+async function handleChat(req, res, rid) {
   let raw;
-  try { raw = await readBody(req); } catch { return sendJSON(res, 400, { error: 'bad body' }); }
-
+  try {
+    raw = await readBody(req);
+  } catch {
+    return sendError(res, 400, 'bad body', 'bad_request');
+  }
   let payload;
-  try { payload = JSON.parse(raw || '{}'); } catch { return sendJSON(res, 400, { error: 'invalid json' }); }
-
+  try {
+    payload = JSON.parse(raw || '{}');
+  } catch {
+    return sendError(res, 400, 'invalid json', 'bad_request');
+  }
   const requested = payload.model;
-  if (!requested) return sendJSON(res, 400, { error: 'model is required' });
-
+  if (!requested) {
+    return sendError(res, 400, 'model is required', 'bad_request');
+  }
   const { limiter, upstreamModel } = resolveModel(requested);
   payload.model = upstreamModel;
   const streaming = payload.stream === true;
-  if (streaming && !payload.stream_options) payload.stream_options = { include_usage: true };
+  if (streaming && !payload.stream_options) {
+    payload.stream_options = { include_usage: true };
+  }
   const bodyStr = JSON.stringify(payload);
+
+  let waited;
+  try {
+    waited = await limiter.acquire();
+  } catch (e) {
+    res.setHeader('retry-after',
+      String(Math.ceil((limiter.maxWaitMs || 60000) / 1000)));
+    log.warn('queue rejected', { rid, model: requested, code: e.code });
+    return sendError(res, 429,
+      `rate limiter: ${e.code} for model ${requested}`,
+      'rate_limit_error', e.code);
+  }
 
   const maxRetries = RETRY.upstream_429_retries ?? 2;
   let attempt = 0;
 
   while (true) {
-    let waited;
-    try { waited = await limiter.acquire(); }
-    catch (e) {
-      res.setHeader('retry-after', String(Math.ceil((limiter.maxWaitMs || 60000) / 1000)));
-      return sendJSON(res, 429, {
-        error: {
-          message: `rate limiter: ${e.code} for model ${requested}`,
-          type: 'rate_limit_error', code: e.code, model: requested,
-        },
-      });
+    const entry = RING.acquire();
+    if (!entry) {
+      limiter.release(0);
+      return sendError(res, 503, 'no healthy OpenRouter API key',
+        'keyring_empty', 'KEYRING_EMPTY');
     }
-
     let upRes;
-    try { upRes = (await callUpstream('POST', '/chat/completions', upstreamHeaders(req.headers), bodyStr)).up; }
-    catch (e) {
+    try {
+      const headers = getUpstreamHeaders(entry.key, req.headers);
+      const out = await callUpstream('POST', '/chat/completions',
+        headers, bodyStr);
+      upRes = out.up;
+    } catch (e) {
+      RING.release(entry, { status: 502 });
       limiter.release(0);
-      return sendJSON(res, 502, { error: { message: 'upstream unreachable: ' + e.message, type: 'upstream_error' } });
+      log.warn('upstream unreachable', { rid, err: e.message });
+      return sendError(res, 502, 'upstream unreachable: ' + e.message,
+        'upstream_error');
     }
 
-    // upstream 429 → give the slot back, wait, retry
-    if (upRes.statusCode === 429 && attempt < maxRetries) {
-      const wait = retryAfterMs(upRes) ?? Math.min((RETRY.backoff_ms || 1000) * 2 ** attempt, RETRY.max_backoff_ms || 15000);
+    const status = upRes.statusCode;
+    const retriable = status === 401 || status === 403 || status === 429;
+    if (retriable && attempt < maxRetries) {
+      const wait = retryAfterMs(upRes) ??
+        Math.min((RETRY.backoff_ms || 1000) * 2 ** attempt,
+          RETRY.max_backoff_ms || 15000);
       upRes.resume();
-      limiter.release(0);
+      RING.release(entry, { status, retryAfterMs: wait });
       attempt += 1;
-      console.log(`[429] ${requested} upstream 429 → retry ${attempt}/${maxRetries} in ${wait} ms`);
+      log.warn('upstream retry', {
+        rid, model: requested, status, attempt, wait_ms: wait,
+        key: entry.id,
+      });
       await sleep(wait);
       continue;
     }
 
-    // ---------- streaming ----------
     if (streaming) {
-      res.writeHead(upRes.statusCode, {
-        'content-type': 'text/event-stream; charset=utf-8',
-        'cache-control': 'no-cache', connection: 'keep-alive',
-      });
-      let chars = 0, usageTokens = 0, buf = '';
-      upRes.on('data', (chunk) => {
-        chars += chunk.length;
-        res.write(chunk);
-        buf += chunk.toString('utf8');
-        let i;
-        while ((i = buf.indexOf('\n')) >= 0) {
-          const line = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (!line.startsWith('data:')) continue;
-          const d = line.slice(5).trim();
-          if (!d || d === '[DONE]') continue;
-          try {
-            const j = JSON.parse(d);
-            if (j.usage && j.usage.total_tokens) usageTokens = j.usage.total_tokens;
-          } catch { /* partial frame */ }
-        }
-      });
-      upRes.on('end', () => {
-        res.end();
-        limiter.release(usageTokens || estimateTokens(raw + chars));
-      });
-      upRes.on('error', () => { try { res.end(); } catch {} limiter.release(0); });
+      relayStream(upRes, res, limiter, entry, waited, requested);
       return;
     }
 
-    // ---------- non-streaming ----------
-    const chunks = [];
-    for await (const c of upRes) chunks.push(c);
-    const out = Buffer.concat(chunks);
+    let out;
+    try {
+      out = await readAll(upRes);
+    } catch (e) {
+      RING.release(entry, { status: 502 });
+      limiter.release(0);
+      return sendError(res, 502, 'upstream read failed: ' + e.message,
+        'upstream_error');
+    }
+    RING.release(entry, { status });
     let tokens = 0;
     try {
-      const j = JSON.parse(out.toString('utf8'));
-      tokens = (j.usage && (j.usage.total_tokens || (j.usage.prompt_tokens || 0) + (j.usage.completion_tokens || 0))) || 0;
-    } catch { tokens = estimateTokens(out.toString('utf8')); }
-
+      tokens = usageTokens(JSON.parse(out.toString('utf8')));
+    } catch {
+      tokens = estimateTokens(out.toString('utf8'));
+    }
     limiter.release(tokens || estimateTokens(raw));
-
-    // If we waited in the queue, tell the client how long.
-    res.writeHead(upRes.statusCode, Object.assign(
-      { 'content-type': upRes.headers['content-type'] || 'application/json' },
-      { 'x-ratelimit-queue-ms': String(waited | 0), 'x-ratelimit-model': requested }));
+    res.writeHead(status, {
+      'content-type': upRes.headers['content-type'] || 'application/json',
+      'x-ratelimit-queue-ms': String(waited | 0),
+      'x-ratelimit-model': requested,
+    });
     res.end(out);
     return;
   }
@@ -215,58 +355,131 @@ async function handleChat(req, res) {
 
 // ---------- transparent proxy ----------
 async function proxy(method, req, res, pathname) {
-  const raw = method === 'GET' || method === 'HEAD' ? '' : await readBody(req);
+  const raw = method === 'GET' || method === 'HEAD'
+    ? '' : await readBody(req);
+  const entry = RING.acquire();
   try {
-    const { up } = await callUpstream(method, pathname, upstreamHeaders(req.headers), raw || undefined);
-    const chunks = [];
-    for await (const c of up) chunks.push(c);
-    const out = Buffer.concat(chunks);
-    res.writeHead(up.statusCode, { 'content-type': up.headers['content-type'] || 'application/json' });
+    const headers = getUpstreamHeaders(entry ? entry.key : null, req.headers);
+    const { up } = await callUpstream(method, pathname, headers,
+      raw || undefined);
+    const out = await readAll(up);
+    if (entry) RING.release(entry, { status: up.statusCode });
+    res.writeHead(up.statusCode, {
+      'content-type': up.headers['content-type'] || 'application/json',
+    });
     res.end(out);
   } catch (e) {
-    sendJSON(res, 502, { error: { message: 'upstream unreachable: ' + e.message, type: 'upstream_error' } });
+    if (entry) RING.release(entry, { status: 502 });
+    sendError(res, 502, 'upstream unreachable: ' + e.message,
+      'upstream_error');
   }
 }
 
 // ---------- server ----------
+let nextRid = 1;
+
 const server = http.createServer(async (req, res) => {
-  const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const p = u.pathname.replace(/\/+$/, '') || '/';
+  const rid = 'r' + (nextRid++);
+  const started = Date.now();
+  res.on('finish', () => {
+    log.info('request', {
+      rid,
+      method: req.method,
+      path: req.url,
+      status: res.statusCode,
+      ms: Date.now() - started,
+    });
+  });
+
+  let p;
+  try {
+    const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    p = u.pathname.replace(/\/+$/, '') || '/';
+  } catch {
+    return sendError(res, 400, 'bad url', 'bad_request');
+  }
 
   if (REQUIRE_KEY) {
-    const got = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-    if (got !== REQUIRE_KEY) return sendJSON(res, 401, { error: { message: 'unauthorized', type: 'auth_error' } });
+    const got = (req.headers.authorization || '')
+      .replace(/^Bearer\s+/i, '');
+    if (got !== REQUIRE_KEY) {
+      return sendError(res, 401, 'unauthorized', 'auth_error');
+    }
   }
 
   try {
     if (p === '/health' || p === '/health/liveliness') {
       return sendJSON(res, 200, {
-        ok: true, uptime_s: Math.round(process.uptime()), upstream: UPSTREAM,
+        ok: true,
+        ready: RING.healthyCount() > 0,
+        uptime_s: Math.round(process.uptime()),
+        upstream: UPSTREAM,
         models: [...limiters.keys()].filter((k) => k !== '*'),
+        keys: RING.size(),
+        keys_healthy: RING.healthyCount(),
         default: CFG.default,
       });
     }
     if (p === '/stats') {
       const out = {};
       for (const [k, l] of limiters) out[k] = l.stats();
-      return sendJSON(res, 200, { uptime_s: Math.round(process.uptime()), limiters: out });
+      return sendJSON(res, 200, {
+        uptime_s: Math.round(process.uptime()),
+        limiters: out,
+        keys: RING.stats(),
+      });
     }
-    if (req.method === 'POST' && p === '/chat/completions') return handleChat(req, res);
-    if (req.method === 'POST' && (p === '/v1/chat/completions')) return handleChat(req, res);
-    if (req.method === 'GET' && (p === '/v1/models' || p === '/models')) return proxy('GET', req, res, '/models');
+    if (req.method === 'POST' &&
+      (p === '/chat/completions' || p === '/v1/chat/completions')) {
+      return handleChat(req, res, rid);
+    }
+    if (req.method === 'GET' && (p === '/v1/models' || p === '/models')) {
+      return proxy('GET', req, res, '/models');
+    }
     return proxy(req.method, req, res, req.url);
   } catch (e) {
-    console.error(e);
-    if (!res.headersSent) sendJSON(res, 500, { error: { message: e.message, type: 'limiter_error' } });
+    log.error('handler failed', { rid, err: e.stack || String(e) });
+    if (!res.headersSent) {
+      sendError(res, 500, e.message, 'limiter_error');
+    }
   }
 });
 
-if (!API_KEY) {
-  console.error(`OPENROUTER_API_KEY is not set in process.env or ${ENV_FILE}.  Starting anyway — calls will fail 401 upstream.`);
+// ---------- lifecycle ----------
+if (!KEYS.length) {
+  log.error('OPENROUTER_API_KEY missing', {
+    env_file: ENV_FILE,
+    hint: 'set it in .env or the environment',
+  });
 } else {
-  console.log(`[auth] OPENROUTER_API_KEY loaded from ${envSource('OPENROUTER_API_KEY')} (${API_KEY.length} chars, ${API_KEY.slice(0, 6)}…)`);
+  log.info('auth', {
+    keys: KEYS.length,
+    source: envSource('OPENROUTER_API_KEY'),
+    env_file: ENV_FILE,
+  });
 }
+
+function shutdown(signal) {
+  log.info('shutdown', { signal });
+  server.close(() => {
+    log.info('shutdown complete');
+    process.exit(0);
+  });
+  if (server.closeAllConnections) server.closeAllConnections();
+  setTimeout(() => process.exit(0), 10000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('unhandledRejection', (e) => {
+  log.error('unhandledRejection', { err: String(e) });
+});
+process.on('uncaughtException', (e) => {
+  log.error('uncaughtException', { err: e.stack || String(e) });
+});
+
 server.listen(PORT, HOST, () => {
-  console.log(`goose-rate-limiter listening on http://${HOST}:${PORT} → ${UPSTREAM}`);
-  console.log(`models: ${[...limiters.keys()].filter((k) => k !== '*').join(', ') || '(default only)'}`);
+  log.info('listening', { host: HOST, port: PORT, upstream: UPSTREAM });
+  log.info('models', {
+    names: [...limiters.keys()].filter((k) => k !== '*'),
+  });
 });

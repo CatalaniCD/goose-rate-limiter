@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # start.sh — run the Goose rate limiter (Node, zero deps) in the background.
 #
-#   ./start.sh              background + health wait (log: /root/workspace/logs/goose-rate-limiter.log)
+#   ./start.sh              background + health wait (log: logs/limiter.out.log)
 #   ./start.sh --foreground run in this terminal (Ctrl-C stops)
 #   ./start.sh --stop       stop the background one
 #
@@ -10,8 +10,8 @@
 set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG="${RATE_LIMITER_LOG:-/root/workspace/logs/goose-rate-limiter.log}"
-PIDFILE="${RATE_LIMITER_PIDFILE:-/root/workspace/logs/goose-rate-limiter.pid}"
+LOG="${RATE_LIMITER_LOG:-$DIR/logs/limiter.out.log}"
+PIDFILE="${RATE_LIMITER_PIDFILE:-$DIR/logs/limiter.pid}"
 CFG="${RATE_LIMITER_CONFIG:-$DIR/config.json}"
 
 PORT="${PORT:-$(node -e "console.log(require(process.argv[1]).listen.port)" "$CFG")}"
@@ -21,7 +21,11 @@ BASE="http://$HOST:$PORT"
 up() { curl -s -m 3 "$BASE/health" >/dev/null 2>&1; }
 
 if [[ "${1:-}" == "--stop" ]]; then
-  if [[ -f "$PIDFILE" ]]; then kill "$(cat "$PIDFILE")" 2>/dev/null || true; rm -f "$PIDFILE"; fi
+  if [[ -f "$PIDFILE" ]]; then
+    pid="$(cat "$PIDFILE")"
+    if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null || true; fi
+    rm -f "$PIDFILE"
+  fi
   pkill -f "node $DIR/server.js" 2>/dev/null || true
   echo "rate limiter stopped"; exit 0
 fi
@@ -50,7 +54,7 @@ if [[ "${1:-}" == "--foreground" ]]; then
   exec env PORT="$PORT" RATE_LIMITER_CONFIG="$CFG" node "$DIR/server.js"
 fi
 
-mkdir -p "$(dirname "$LOG")"
+mkdir -p "$(dirname "$LOG")" "$DIR/logs"
 PORT="$PORT" RATE_LIMITER_CONFIG="$CFG" nohup node "$DIR/server.js" >>"$LOG" 2>&1 &
 echo $! >"$PIDFILE"
 echo "pid $(cat "$PIDFILE") — log: $LOG"

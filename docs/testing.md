@@ -4,7 +4,7 @@
 > what is still uncovered.
 
 - **Date:** 2026-12-28
-- **Command:** `node test.js` → exit 0, **13/13 passed**
+- **Command:** `node test.js` → exit 0, **15/15 passed**
 - **Dependencies:** none (Node stdlib only: `assert`, `http`, `child_process`)
 
 ## Strategy
@@ -25,6 +25,8 @@ assertions are "took at least ~1 window" plus generous upper bounds.
 | # | test | asserts |
 |---|---|---|
 | 0 | `unitEnv` | `env.js` parses quotes / `export` / comments and puts `.env` into `process.env` without overriding a real env var (`envSource()` says `.env` vs `process.env`) |
+| 0b | `unitKeyring` | 4 keys parsed; 3 keys used 3× each over 9 acquires (even spread); a 429 cools a key and it is skipped until expiry |
+| 0c | `unitLogger` | `sk-or-…` and `authorization` are redacted before reaching `logs/limiter.log` |
 | 1 | `unitRpm` | 4 `acquire()` at rpm 2 take ≥ 1 s (and < 15 s) — the 3rd waits for the window to roll |
 | 2 | `unitConcurrency` | `max_parallel_requests: 1` → peak in-flight is exactly 1 |
 | 3 | `unitTpm` | after 1 000 tokens in a 1 000-token window, the next acquire waits ≥ 0.8 s |
@@ -72,7 +74,7 @@ e2e:
   ok  stream=true → SSE relayed, [DONE] seen
   ok  stream usage counted from the SSE usage chunk: +77 tokens
 
-13/13 passed
+15/15 passed
 ```
 
 Live checks outside the suite:

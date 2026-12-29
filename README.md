@@ -20,7 +20,9 @@ so Goose only ever knows the limiter.
 | file | lines | what it is |
 |---|---:|---|
 | `limiter.js` | ~150 | `ModelLimiter` — pure in-memory state: rpm window, tpm window, max parallel, FIFO queue. No I/O. |
-| `env.js` | ~70 | the only `.env` reader: `require('./env')` puts `.env` into `process.env` (real env wins). |
+| `env.js` | ~100 | the only `.env` reader: `require('./env')` puts `.env` into `process.env` (real env wins). |
+| `logger.js` | ~100 | JSON-line logging to `logs/limiter.log` with UTC `ts`, level, request id; secrets redacted. |
+| `keyring.js` | ~150 | one key or many (`OPENROUTER_API_KEYS`), even round-robin spread, per-key cooldown. |
 | `server.js` | 276 | OpenAI-compatible HTTP server: limits `/v1/chat/completions`, proxies everything else, `/health`, `/stats`. |
 | `config.json` | 38 | listen host/port, upstream URL, default + per-model limits, retry, queue. |
 | `test.js` | 192 | dependency-free test runner: 4 unit tests + 1 end-to-end test (mock upstream). |
@@ -66,6 +68,50 @@ on an OpenRouter throttle.
 `nvidia/nemotron-3-ultra-550b-a55b:free`) before calling OpenRouter. Any model name
 Goose sends that is not in `config.json` goes to the `*` default bucket — still limited,
 passed straight through.
+
+## Logging — `logs/limiter.log`
+
+JSON lines, UTC timestamps, written next to the code (`goose-rate-limiter/logs/`):
+
+```json
+{"ts":"2026-12-29T13:39:02.375Z","level":"info","msg":"request",
+ "rid":"r2","method":"POST","path":"/v1/chat/completions",
+ "status":200,"ms":3339}
+```
+
+- `ts` is always ISO-8601 UTC; `level` is debug / info / warn / error.
+- every request gets `rid`, method, path, status, ms (access log).
+- startup: `auth` (key count + source), `listening`, `models`;
+  shutdown: `shutdown` / `shutdown complete`; failures: `warn` / `error`.
+- `sk-or-…` keys, `authorization` and `api_key` fields are redacted — the
+  logger never writes a secret.
+- rotation at 5 MB (`RATE_LIMITER_LOG_MAX_BYTES`) to `limiter.log.1`.
+- `LOG_LEVEL=debug|info|warn|error`; `RATE_LIMITER_LOG_DIR` to move the dir.
+
+`start.sh` writes the child process stdout/stderr to
+`logs/limiter.out.log` and the pid to `logs/limiter.pid`.
+
+## Multiple OpenRouter keys (uniform spread)
+
+Set one key in `OPENROUTER_API_KEY`, or several comma separated in
+`OPENROUTER_API_KEYS` (both are read; duplicates dropped):
+
+```
+OPENROUTER_API_KEY="sk-or-v1-aaa…"
+OPENROUTER_API_KEYS="sk-or-v1-bbb…,sk-or-v1-ccc…"
+```
+
+`keyring.js` hands each request the healthy key with the **fewest
+in-flight requests**, ties broken round-robin — so load is spread evenly
+across keys. The models do not change: keys belong to the upstream.
+
+- a key answering 401/403 is cooled for 60 s, 429 for 15 s (or the
+  `Retry-After` the upstream sent), 5xx for 5 s; it is skipped while cooling
+  and the request is retried on the next key (up to `upstream_429_retries`).
+- no healthy key → `503 keyring_empty`.
+- `/stats → keys[]` shows per-key `id` (sha256 prefix, never the key),
+  `in_flight`, `healthy`, `cooldown_ms`, `requests`, `failures`.
+- `/health → keys`, `keys_healthy`, `ready`.
 
 ## Routes
 
