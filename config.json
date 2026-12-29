@@ -1,0 +1,39 @@
+{
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 4000
+  },
+  "upstream": {
+    "base_url": "https://openrouter.ai/api/v1",
+    "api_key_env": "OPENROUTER_API_KEY"
+  },
+  "default": {
+    "rpm": 19,
+    "tpm": 500000,
+    "max_parallel_requests": 2
+  },
+  "models": {
+    "goose-worker": {
+      "upstream_model": "particle-ai/particle-1:free",
+      "rpm": 19,
+      "tpm": 500000,
+      "max_parallel_requests": 2
+    },
+    "goose-planner": {
+      "upstream_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "rpm": 19,
+      "tpm": 500000,
+      "max_parallel_requests": 2
+    }
+  },
+  "retry": {
+    "upstream_429_retries": 2,
+    "backoff_ms": 1000,
+    "max_backoff_ms": 15000
+  },
+  "queue": {
+    "poll_ms": 100,
+    "max_queue_ms": 60000,
+    "max_queue": 200
+  }
+}

@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# start.sh — run the Goose rate limiter (Node, zero deps) in the background.
+#
+#   ./start.sh              background + health wait (log: /root/workspace/logs/goose-rate-limiter.log)
+#   ./start.sh --foreground run in this terminal (Ctrl-C stops)
+#   ./start.sh --stop       stop the background one
+#
+# Port: $PORT, or listen.port in config.json (default 4000 — the address Goose
+# already points at, so the limiter is a drop-in for the LiteLLM proxy).
+set -uo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG="${RATE_LIMITER_LOG:-/root/workspace/logs/goose-rate-limiter.log}"
+PIDFILE="${RATE_LIMITER_PIDFILE:-/root/workspace/logs/goose-rate-limiter.pid}"
+CFG="${RATE_LIMITER_CONFIG:-$DIR/config.json}"
+
+PORT="${PORT:-$(node -e "console.log(require(process.argv[1]).listen.port)" "$CFG")}"
+HOST="${HOST:-$(node -e "console.log(require(process.argv[1]).listen.host)" "$CFG")}"
+BASE="http://$HOST:$PORT"
+
+up() { curl -s -m 3 "$BASE/health" >/dev/null 2>&1; }
+
+if [[ "${1:-}" == "--stop" ]]; then
+  if [[ -f "$PIDFILE" ]]; then kill "$(cat "$PIDFILE")" 2>/dev/null || true; rm -f "$PIDFILE"; fi
+  pkill -f "node $DIR/server.js" 2>/dev/null || true
+  echo "rate limiter stopped"; exit 0
+fi
+
+if up; then echo "rate limiter already listening on $BASE"; exit 0; fi
+
+[[ -f "$DIR/.env" ]] || echo "warning: $DIR/.env missing — OPENROUTER_API_KEY must be in the environment" >&2
+
+if [[ "${1:-}" == "--foreground" ]]; then
+  exec env PORT="$PORT" RATE_LIMITER_CONFIG="$CFG" node "$DIR/server.js"
+fi
+
+mkdir -p "$(dirname "$LOG")"
+PORT="$PORT" RATE_LIMITER_CONFIG="$CFG" nohup node "$DIR/server.js" >>"$LOG" 2>&1 &
+echo $! >"$PIDFILE"
+echo "pid $(cat "$PIDFILE") — log: $LOG"
+
+for i in $(seq 1 20); do
+  up && { echo "rate limiter ready on $BASE after ~${i}s"; exit 0; }
+  sleep 1
+done
+echo "ERROR: rate limiter did not answer on $BASE — tail $LOG" >&2
+exit 1

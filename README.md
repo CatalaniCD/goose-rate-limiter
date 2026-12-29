@@ -1,2 +1,205 @@
-# nodejs-llm-rate-limiter-
-Rate-Limiter for LLMs based of Node.js and LiteLLM config.yaml
+# goose-rate-limiter
+
+A small **Node.js rate limiter** that sits between Goose and OpenRouter.
+Zero npm dependencies (Node stdlib only). It is a drop-in for the LiteLLM proxy
+Goose was using: **same port (4000), same model names, same limits** — but it
+can hold many models, and it **queues instead of failing**.
+
+```
+goose  ──►  http://127.0.0.1:4000  ──►  https://openrouter.ai/api/v1
+             (this server)                (OpenRouter URL + key live here)
+```
+
+The OpenRouter base URL and API key are loaded **at the limiter** (config.json + .env),
+so Goose only ever knows the limiter.
+
+---
+
+## Files
+
+| file | lines | what it is |
+|---|---:|---|
+| `limiter.js` | ~150 | `ModelLimiter` — pure in-memory state: rpm window, tpm window, max parallel, FIFO queue. No I/O. |
+| `server.js` | 276 | OpenAI-compatible HTTP server: limits `/v1/chat/completions`, proxies everything else, `/health`, `/stats`. |
+| `config.json` | 38 | listen host/port, upstream URL, default + per-model limits, retry, queue. |
+| `test.js` | 192 | dependency-free test runner: 4 unit tests + 1 end-to-end test (mock upstream). |
+| `start.sh` | 47 | start/stop the limiter in the background with a health wait. |
+| `.env` | 3 | `OPENROUTER_API_KEY` (chmod 600), optional `RATE_LIMITER_KEY`. |
+| `README.md` | this | |
+
+## Docs
+
+| artifact | what it holds |
+|---|---|
+| [`docs/intent.md`](docs/intent.md) | the problem, what is wanted, constraints, open questions |
+| [`docs/spec.md`](docs/spec.md) | R1–R15 requirements, architecture, API contract, config, acceptance |
+| [`docs/plan.md`](docs/plan.md) | files that change, order of work, risks, proof |
+| [`docs/testing.md`](docs/testing.md) | the 12 checks, evidence, gaps |
+| [`docs/review.md`](docs/review.md) | the bug / security / compliance passes and their findings |
+
+## How it works
+
+**Per model** (key = the model name Goose sends) the limiter keeps:
+
+- `rpm` — requests per rolling 60 s window (timestamps pruned by time),
+- `tpm` — tokens per rolling 60 s window (counted from the `usage` the upstream returns),
+- `max_parallel_requests` — in-flight cap,
+- a **FIFO queue** in front of all three: a request that would exceed a limit waits,
+  it does not fail. Only if it waits longer than `max_queue_ms` (60 s) or the queue is
+  full (`max_queue` 200) does the client get `429` + `Retry-After`.
+
+A blocked queue **wakes itself** at the moment the window rolls (`blockedFor()` →
+`setTimeout`), and `release()` re-pumps when a slot frees, so there is no busy poll.
+
+**Tokens.** Non-streaming: read from `usage.total_tokens` in the response.
+Streaming: the limiter forces `stream_options.include_usage = true`, relays the SSE
+chunks, and reads the usage frame. If the upstream never sends usage, it falls back to
+`chars / 4`.
+
+**Upstream 429.** The limiter gives the concurrency slot back, waits `Retry-After` (or
+exponential backoff 1 s → 15 s, 2 retries), and retries the same call. It never wedges
+on an OpenRouter throttle.
+
+**Model aliases.** Goose sends `goose-worker` / `goose-planner`; the limiter rewrites
+`model` to the upstream id (`particle-ai/particle-1:free`,
+`nvidia/nemotron-3-ultra-550b-a55b:free`) before calling OpenRouter. Any model name
+Goose sends that is not in `config.json` goes to the `*` default bucket — still limited,
+passed straight through.
+
+## Routes
+
+| route | behaviour |
+|---|---|
+| `POST /v1/chat/completions` (also `/chat/completions`) | **limited** — queue → upstream → tokens counted |
+| `GET /v1/models` | proxied to OpenRouter |
+| any other path | proxied untouched |
+| `GET /health`, `/health/liveliness` | `{ok, uptime_s, upstream, models, default}` |
+| `GET /stats` | per-model live counters: `served`, `tokens_total`, `tokens_last_minute`, `used_last_minute`, `in_flight`, `queued`, `blocked_for_ms`, `avg_wait_ms`, `rejected` |
+
+Response headers on a limited call: `x-ratelimit-queue-ms` (how long it waited in the
+queue) and `x-ratelimit-model` (the model name Goose asked for).
+
+## Add a model
+
+Edit `config.json`:
+
+```json
+{
+  "models": {
+    "goose-worker":  { "upstream_model": "particle-ai/particle-1:free",            "rpm": 19, "tpm": 500000, "max_parallel_requests": 2 },
+    "goose-planner": { "upstream_model": "nvidia/nemotron-3-ultra-550b-a55b:free", "rpm": 19, "tpm": 500000, "max_parallel_requests": 2 },
+    "goose-fast":    { "upstream_model": "meta-llama/llama-3.3-70b-instruct:free", "rpm": 10, "tpm": 200000, "max_parallel_requests": 1 }
+  }
+}
+```
+
+then `./start.sh --stop && ./start.sh`. `"default"` is the bucket for any other model
+name (so an unknown model is still limited, never unlimited).
+
+## Run
+
+```bash
+cd /root/workspace/goose-rate-limiter
+./start.sh              # background on 127.0.0.1:4000, waits for /health, log in ../logs/
+./start.sh --foreground # in this terminal
+./start.sh --stop
+curl -s http://127.0.0.1:4000/health | jq
+curl -s http://127.0.0.1:4000/stats  | jq
+```
+
+`.env` holds the key (same name as the LiteLLM `.env`, so it can be copied or symlinked):
+
+```
+OPENROUTER_API_KEY="sk-or-…"
+# RATE_LIMITER_KEY="change-me"    # optional: require Bearer <key> from clients
+```
+
+Env overrides: `PORT`, `HOST`, `RATE_LIMITER_CONFIG`, `OPENROUTER_BASE_URL`,
+`RATE_LIMITER_KEY`.
+
+## Wiring Goose
+
+`~/.config/goose/config.yaml` already points Goose at the gateway:
+
+```yaml
+active_provider: litellm          # the OpenAI-compatible HTTP client in goose
+providers:
+  litellm:
+    model: goose-worker
+LITELLM_HOST: http://localhost:4000/
+```
+
+Because the limiter takes the **same port** the LiteLLM proxy did, no Goose change is
+needed beyond the host above — the limiter is the gateway. `../start_stack.sh` now starts
+the limiter by default (`GW_LITELLM=1 ./start_stack.sh` restores LiteLLM).
+
+To run the limiter on a different port (leaving LiteLLM on 4000), set `listen.port`
+in `config.json` (e.g. 4001) and `LITELLM_HOST: http://localhost:4001/`.
+
+## Tests
+
+```bash
+node test.js        # 12 assertions, no framework
+```
+
+Covers: rpm window (4 requests at rpm 2 take ~1 s), `max_parallel_requests` (peak 1),
+tpm window (waits once the window is full), queue timeout → `QUEUE_TIMEOUT`,
+and an end-to-end run with a mock upstream: `/health`, 4 concurrent calls all 200 with
+rpm 2 enforced, model alias rewritten, `x-ratelimit-queue-ms`, `/stats`, unknown model →
+`*` bucket, `stream:true` SSE relay + usage counted from the usage frame (+77 tokens).
+
+**Measured 2026-12-28:** 12/12 passed; a real OpenRouter call through the limiter
+returned `particle-ai/particle-1:free` with `x-ratelimit-queue-ms: 0`, 105 tokens
+counted; a `goose run` through the limiter answered `pong` with 4 served calls.
+
+## Limits chosen (from `../litellm/litellm_config.yaml`)
+
+| model | upstream | rpm | tpm | max parallel |
+|---|---|---:|---:|---:|
+| goose-worker | particle-ai/particle-1:free | 19 | 500 000 | 2 |
+| goose-planner | nvidia/nemotron-3-ultra-550b-a55b:free | 19 | 500 000 | 2 |
+| `*` default | whatever was asked | 19 | 500 000 | 2 |
+
+Retry: `upstream_429_retries 2`, backoff 1 s → 15 s. Queue: poll 100 ms,
+`max_queue_ms` 60 s, `max_queue` 200.
+
+**Note (2026-12-28):** `nvidia/nemotron-3-ultra-550b-a55b:free` is served with a 404
+by its upstream provider (Nvidia) — an availability problem on OpenRouter's side, not
+the limiter: the alias is rewritten, the call is counted (`goose-planner served=1,
+tokens=22`), and `GET /v1/models` (proxied, 460 models) still lists it.
+
+`GET /v1/models` is proxied straight through and currently returns 460 OpenRouter models.
+
+## License
+
+[MIT](LICENSE) © 2026 goose-rate-limiter contributors.
+
+## Repo layout
+
+```
+goose-rate-limiter/
+├── limiter.js        # the state machine (rpm / tpm / parallel / queue)
+├── server.js         # the HTTP gateway
+├── config.json       # listen, upstream, models, retry, queue
+├── .env.example      # copy to .env (gitignored)
+├── test.js           # node test.js → 12/12
+├── start.sh          # start/stop in the background
+├── LICENSE           # MIT
+├── README.md
+└── docs/
+    └── intent.md  spec.md  plan.md  testing.md  review.md
+```
+
+## Repository
+
+| | |
+|---|---|
+| remote | `origin` → <https://github.com/CatalaniCD/nodejs-llm-rate-limiter> |
+| branch | `master` (tracks `origin/master`) |
+| history | `8c47cd1` initial commit (LICENSE + placeholder README) → implementation commit |
+
+```bash
+git fetch origin
+git status                  # working tree is clean
+git push origin master      # push the implementation commit
+```
