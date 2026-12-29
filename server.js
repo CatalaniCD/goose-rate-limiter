@@ -44,9 +44,11 @@ function parseConfig(raw) {
  * Read and sanity-check config.yaml.
  * @return {object} the parsed config
  */
+const CFG_FILE = process.env.RATE_LIMITER_CONFIG ||
+  path.join(DIR, 'config.yaml');
+
 function loadConfig() {
-  const file = process.env.RATE_LIMITER_CONFIG ||
-    path.join(DIR, 'config.yaml');
+  const file = CFG_FILE;
   let cfg;
   try {
     cfg = parseConfig(fs.readFileSync(file, 'utf8'));
@@ -337,7 +339,9 @@ async function handleChat(req, res, rid) {
   }
 
   const maxRetries = RETRY.upstream_429_retries ?? 2;
+  const maxNetRetries = RETRY.network_retries ?? 2;
   let attempt = 0;
+  let netAttempt = 0;
 
   while (true) {
     const entry = RING.acquire();
@@ -360,6 +364,20 @@ async function handleChat(req, res, rid) {
         headers, bodyStr);
       upRes = out.up;
     } catch (e) {
+      // A dropped/timed-out upstream socket is retried: the first call of a
+      // goose session is large, and OpenRouter does cut it. Short budget so
+      // the client sees an answer, not a 502 after minutes.
+      if (netAttempt < maxNetRetries) {
+        const wait = Math.min(1000 * 2 ** netAttempt, 8000);
+        RING.release(entry, { status: 502, retryAfterMs: wait });
+        netAttempt += 1;
+        log.warn('upstream retry', {
+          rid, model: requested, status: 502, attempt: netAttempt,
+          wait_ms: wait, key: entry.id, err: e.message,
+        });
+        await sleep(wait);
+        continue;
+      }
       RING.release(entry, { status: 502 });
       limiter.release(0);
       log.warn('upstream unreachable', { rid, err: e.message });
@@ -394,6 +412,14 @@ async function handleChat(req, res, rid) {
       out = await readAll(upRes);
     } catch (e) {
       RING.release(entry, { status: 502 });
+      if (netAttempt < maxNetRetries) {
+        netAttempt += 1;
+        log.warn('upstream retry', {
+          rid, model: requested, status: 502, attempt: netAttempt,
+          wait_ms: 0, key: entry.id, err: 'read: ' + e.message,
+        });
+        continue;
+      }
       limiter.release(0);
       return sendError(res, 502, 'upstream read failed: ' + e.message,
         'upstream_error');
@@ -546,7 +572,9 @@ process.on('uncaughtException', (e) => {
 });
 
 server.listen(PORT, HOST, () => {
-  log.info('listening', { host: HOST, port: PORT, upstream: UPSTREAM });
+  log.info('listening', {
+    host: HOST, port: PORT, upstream: UPSTREAM, config: CFG_FILE,
+  });
   log.info('models', {
     names: [...limiters.keys()].filter((k) => k !== '*'),
   });

@@ -314,8 +314,15 @@ counted; a `goose run` through the limiter answered `pong` with 4 served calls.
 | goose-planner | nvidia/nemotron-3-ultra-550b-a55b:free | 19 | 500 000 | 2 |
 | `*` default | whatever was asked | 19 | 500 000 | 2 |
 
-Retry: `upstream_429_retries 2`, backoff 1 s → 15 s. Queue: poll 100 ms,
-`max_queue_ms` 60 s, `max_queue` 200.
+Retry: `upstream_429_retries 5`, `network_retries 2`, backoff 3 s → 45 s
+(429/401/403) and 1 s → 2 s for a dropped or timed-out upstream socket. Queue:
+poll 100 ms, `max_queue_ms` 60 s, `max_queue` 200.
+
+**No 502 on a cold first call.** A dropped/timed-out upstream connection is retried
+(`network_retries`, default 2) before the limiter answers `502` — the first call of a
+goose session is large, and OpenRouter does cut it. The startup log line `listening`
+records the config file actually used (`config: …/config.yaml`), and the limiter reads
+nothing outside its own directory: `config.yaml`, `.env`, `logs/` only.
 
 **Note (2026-12-28):** `nvidia/nemotron-3-ultra-550b-a55b:free` is served with a 404
 by its upstream provider (Nvidia) — an availability problem on OpenRouter's side, not

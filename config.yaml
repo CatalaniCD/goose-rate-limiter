@@ -30,6 +30,7 @@ models:
 
 retry:
   upstream_429_retries: 5
+  network_retries: 2
   backoff_ms: 3000
   max_backoff_ms: 45000
 
